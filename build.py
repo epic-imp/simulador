@@ -7,6 +7,7 @@ Uso:  python3 build.py
 """
 
 import base64
+import gzip
 import os
 import re
 import sys
@@ -65,18 +66,19 @@ def main():
         raise ValueError("sobrou referência externa no HTML: " + ", ".join(externas))
 
     os.makedirs(DIST, exist_ok=True)
-    saida = os.path.join(DIST, "index.html")
-    with open(saida, "w", encoding="utf-8") as f:
-        f.write(html)
+    dados = html.encode("utf-8")
+    for nome in ("index.html", "epic-simulador.html"):
+        with open(os.path.join(DIST, nome), "wb") as f:
+            f.write(dados)
 
-    # cópia com nome próprio, para não confundir com o index.html da raiz
-    copia = os.path.join(DIST, "epic-simulador.html")
-    with open(copia, "w", encoding="utf-8") as f:
-        f.write(html)
+    comprimido = os.path.join(DIST, "index.html.gz")
+    with open(comprimido, "wb") as f:
+        with gzip.GzipFile(filename="", fileobj=f, mode="wb", mtime=0) as gz:
+            gz.write(dados)
 
-    tamanho = os.path.getsize(saida) / 1024
-    print("dist/index.html         %.1f KB" % tamanho)
+    print("dist/index.html         %.1f KB" % (len(dados) / 1024))
     print("dist/epic-simulador.html  (cópia idêntica, para abrir com dois cliques)")
+    print("dist/index.html.gz      %.1f KB" % (os.path.getsize(comprimido) / 1024))
     print("referências externas: %s" % (externas or "nenhuma — arquivo autossuficiente"))
 
 
