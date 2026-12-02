@@ -1,5 +1,6 @@
 """Verifica empacotamento e falhas do build usando apenas a biblioteca padrao."""
 import base64
+import gzip
 import os
 from pathlib import Path
 import re
@@ -34,8 +35,12 @@ class BuildTests(unittest.TestCase):
     def test_generated_html_matches_sources_and_images(self):
         result = self.build()
         self.assertEqual(result.returncode, 0, result.stderr)
-        html = (self.root / "dist/index.html").read_text(encoding="utf-8")
-        self.assertEqual(html, (self.root / "dist/epic-simulador.html").read_text(encoding="utf-8"))
+        data = (self.root / "dist/index.html").read_bytes()
+        compressed = (self.root / "dist/index.html.gz").read_bytes()
+        self.assertEqual(data, (self.root / "dist/epic-simulador.html").read_bytes())
+        self.assertEqual(gzip.decompress(compressed), data)
+        self.assertEqual(compressed[4:8], bytes(4))
+        html = data.decode("utf-8")
         css = re.search(r"<style>\n(.*?)\n</style>", html, re.S).group(1)
         self.assertEqual(css, (ROOT / "css/styles.css").read_text(encoding="utf-8").rstrip())
         js = re.search(r"<script>\n(.*?)\n</script>", html, re.S).group(1)

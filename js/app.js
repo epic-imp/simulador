@@ -7,14 +7,14 @@ window.onerror = function(msg, arquivo, linha){
   alvo.innerHTML = '<div style="max-width:640px;margin:40px auto;padding:20px;'
     + 'border-left:3px solid #a4262c;background:#fdf4f4;font-family:system-ui,sans-serif">'
     + '<strong style="display:block;margin-bottom:6px">O simulador falhou ao carregar</strong>'
-    + '<p style="margin:0 0 8px;color:#5a6a7a">' + esc(msg) + '</p>'
-    + '<p style="margin:0;color:#5a6a7a;font-size:12px">' + esc(arquivo) + ' linha ' + esc(linha) + '</p></div>';
+    + '<p style="margin:0 0 8px;color:#5a6a7a">' + String(msg) + '</p>'
+    + '<p style="margin:0;color:#5a6a7a;font-size:12px">' + String(arquivo) + ' linha ' + linha + '</p></div>';
   return false;
 };
 
 function resolveAsset(u){ if (u.indexOf("data:") === 0) return u;
   try { return new URL(u, document.baseURI).href; } catch(e){ return u; } }
-var VERSAO = "2026.09.09-b";   // carimbo de versao, visivel no rodape e na aba Fontes
+var VERSAO = "2026.12.02-num";   // carimbo de versao, visivel no rodape e na aba Fontes
 var LOGO_DARK = resolveAsset("img/logo-epic.png");
 var LOGO_LIGHT = resolveAsset("img/logo-epic-branca.png");
 
@@ -31,7 +31,10 @@ var DEFAULTS = {
   comissao:"0", irpjCsll:"34", despDedutiveis:"0", margemAlvo:"30", tema69:"1",
   ufAdquirente:"BA", tradingPct:"0", tradingFixo:"0", icmsImpCO:"0",
   icmsImpCOCreditavel:"1", icmsVendaCO:"4", creditarServico:"0", despesasInclusas:"0",
-  tradingPagaCliente:"0"
+  tradingPagaCliente:"0",
+  /* reforma tributaria do consumo (EC 132/2023, LC 214/2025) */
+  anoApuracao:"2027", cbs:"11,2", ibsUF:"0,05", ibsMun:"0,05", isImp:"0",
+  ibsCbsCreditavel:"1", ipiMantido:"0"
 };
 var PROP_DEF = {
   cliente:"", cnpj:"", numero:"", data:"",
@@ -44,7 +47,7 @@ var PROP_DEF = {
    ao cliente sao os mesmos nos tres cenarios. */
 var FORN_KEYS = ["nome","origem","preferencia","ptax","nVolumes","qtdPorVolume","pesoPorVolume",
   "fobUnit","freteIntl","seguroPct","freteNacional","ii","ipiImp","pisImp","cofinsImp",
-  "adicCofins","afrmm","siscomex","antidumping","icmsImp","icmsImpCreditavel",
+  "adicCofins","afrmm","siscomex","antidumping","isImp","icmsImp","icmsImpCreditavel",
   "despachante","armazenagem","outras"];
 
 function fornPadrao(nome){
@@ -56,22 +59,15 @@ function fornPadrao(nome){
   return normalizar(o);
 }
 function loadForn(){
-  var base = { A: fornPadrao("Fornecedor A"), B: fornPadrao("Fornecedor B"), C: fornPadrao("Fornecedor C") };
-  try {
-    var raw = localStorage.getItem("epic_forn");
-    if (raw){
-      var o = JSON.parse(raw);
-      ["A","B","C"].forEach(function(id){
-        if (!o[id]) return;
-        for (var i = 0; i < FORN_KEYS.length; i++){
-          var k = FORN_KEYS[i];
-          if (o[id][k] !== undefined) base[id][k] = o[id][k];
-        }
-        normalizar(base[id]);
-      });
-    }
-  } catch(e){}
-  return base;
+  var saved = load("epic_forn", {});
+  ["A","B","C"].forEach(function(id){
+    var fornecedor = saved[id];
+    saved[id] = normalizar({
+      ...fornPadrao("Fornecedor " + id),
+      ...(fornecedor && typeof fornecedor === "object" && !Array.isArray(fornecedor) ? fornecedor : {})
+    });
+  });
+  return saved;
 }
 
 /* Junta os parametros de venda com as variaveis de um fornecedor. */
@@ -86,66 +82,141 @@ function paramsForn(id){
 }
 
 function load(k, def){
-  try{ var raw = localStorage.getItem(k); if(!raw) return Object.assign({},def);
-       var o = JSON.parse(raw); var out = Object.assign({},def);
-       for(var i in def){ if(o[i]!==undefined) out[i]=o[i]; } return out;
-  }catch(e){ return Object.assign({},def); }
+  try{
+    var o = JSON.parse(localStorage.getItem(k));
+    if (o && typeof o === "object" && !Array.isArray(o)) return {...def, ...o};
+  }catch(e){}
+  return def === null ? null : {...def};
+}
+
+function loadParams(){
+  var saved = load("epic_params", null);
+  if (saved && !Object.prototype.hasOwnProperty.call(saved, "anoApuracao")) {
+    saved.anoApuracao = "2026"; // preserva o regime usado nas simulações anteriores
+  }
+  return normalizar({...DEFAULTS, ...saved});
 }
 function save(){
+  if (S.semSalvar) return;
   try{ localStorage.setItem("epic_params", JSON.stringify(S.p));
-       localStorage.setItem("epic_prop", JSON.stringify(S.prop));
+       localStorage.setItem("epic_prop", JSON.stringify({...S.prop, modalidadeSimulacao:S.modo}));
        localStorage.setItem("epic_forn", JSON.stringify(S.forn)); }catch(e){}
 }
 
 /* ==================================================================
-   NUMERA\u00c7\u00c3O DAS PROPOSTAS
-   Sequencial real, gravado no navegador. Reinicia a cada ano.
+   NUMERAÇÃO DAS PROPOSTAS — formato AAAA-NNN (ex.: 2027-001)
+   AAAA é o ano de apuração da simulação (aba Parâmetros) e NNN o
+   sequencial daquele ano. Regras:
+   - o número só é gasto ao gerar o PDF; até lá a tela mostra o próximo
+     livre, então a sequência fica em ordem e sem buracos;
+   - antes de emitir, confere o contador, o histórico e o que outra aba
+     do navegador gravou: um número nunca é usado duas vezes;
+   - reimprimir a mesma simulação (versão do cliente e interna) mantém o
+     número; qualquer mudança de parâmetro, cliente ou data gera o próximo.
    ================================================================== */
+var RE_NUM = /^(\d{4})-(\d{3,})$/;
+
 function hojeBR(){ return new Date().toLocaleDateString("pt-BR"); }
 function pad3(n){ n = String(n); while (n.length < 3) n = "0" + n; return n; }
 
 function carregarNum(){
-  var o = { seq:0, ano:new Date().getFullYear(), historico:[] };
-  try{
-    var raw = localStorage.getItem("epic_num");
-    if (raw){
-      var d = JSON.parse(raw);
-      if (typeof d.seq === "number") o.seq = d.seq;
-      if (typeof d.ano === "number") o.ano = d.ano;
-      if (Array.isArray(d.historico)) o.historico = d.historico.filter(function(x){
-        return x && typeof x === "object" && !Array.isArray(x);
-      });
-    }
-  }catch(e){}
-  return o;
+  var d = load("epic_num", {});
+  var seq = d.seqPorAno && typeof d.seqPorAno === "object" ? d.seqPorAno : {};
+  d.seqPorAno = {};
+  for (var k in seq) {
+    if (/^\d{4}$/.test(k) && Number.isSafeInteger(seq[k]) && seq[k] >= 0) d.seqPorAno[k] = seq[k];
+  }
+  // O contador AAAA-NNN é independente de seq/ano, que ficam no registro legado.
+  d.historico = Array.isArray(d.historico) ? d.historico.filter(function(x){
+    return x && typeof x === "object" && !Array.isArray(x);
+  }) : [];
+  return d;
 }
 function salvarNum(){ try{ localStorage.setItem("epic_num", JSON.stringify(S.num)); }catch(e){} }
 
-function proximoNumero(){
-  var ano = new Date().getFullYear();
-  if (S.num.ano !== ano){ S.num.ano = ano; S.num.seq = 0; }   // vira o ano, reinicia
-  S.num.seq++;
-  salvarNum();
-  return pad3(S.num.seq) + "/" + ano;
+/* Junta o que veio de fora (outra aba) sem nunca diminuir o contador. */
+function mesclarNum(outro){
+  if (!outro) return;
+  var seq = outro.seqPorAno || {};
+  for (var k in seq) if (typeof seq[k] === "number") S.num.seqPorAno[k] = Math.max(S.num.seqPorAno[k] || 0, seq[k]);
+  var visto = Object.create(null);
+  S.num.historico.forEach(function(x){ visto[x.numero] = 1; });
+  (outro.historico || []).forEach(function(x){ if (x && x.numero && !visto[x.numero]){ S.num.historico.push(x); visto[x.numero] = 1; } });
+  S.num.historico.sort(function(a, b){ return String(b.emitidoEm || "").localeCompare(String(a.emitidoEm || "")); });
 }
+function sincronizarNum(){ mesclarNum(carregarNum()); }
+
+function anoNumeracao(){ return regime(S.p).ano; }
+function formatarNumero(ano, n){ return ano + "-" + pad3(n); }
 function jaEmitida(numero){
   for (var i = 0; i < S.num.historico.length; i++)
     if (S.num.historico[i].numero === numero) return true;
   return false;
 }
-/* Grava a proposta no hist\u00f3rico. Chamado ao gerar o PDF. */
+function registroDe(numero){
+  for (var i = 0; i < S.num.historico.length; i++)
+    if (S.num.historico[i].numero === numero) return S.num.historico[i];
+  return null;
+}
+function maiorEmitido(ano){
+  var m = S.num.seqPorAno[ano] || 0;
+  S.num.historico.forEach(function(x){
+    var r = RE_NUM.exec(String(x.numero));
+    if (r && Number(r[1]) === ano) m = Math.max(m, Number(r[2]));
+  });
+  return m;
+}
+function proximoLivre(ano){
+  ano = ano || anoNumeracao();
+  var n = maiorEmitido(ano) + 1;
+  while (jaEmitida(formatarNumero(ano, n))) n++;
+  return formatarNumero(ano, n);
+}
+function emitidasNoAno(ano){
+  var n = 0, pre = ano + "-";
+  S.num.historico.forEach(function(x){ if (String(x.numero).indexOf(pre) === 0) n++; });
+  return n;
+}
+function assinatura(txt){
+  var h = 5381;
+  for (var i = 0; i < txt.length; i++) h = ((h * 33) ^ txt.charCodeAt(i)) >>> 0;
+  return txt.length + "-" + h.toString(36);
+}
+/* Identidade da simulação: muda se qualquer parâmetro, dado comercial ou a modalidade mudar. */
+function assinaturaSimulacao(){
+  var prop = {...S.prop};
+  delete prop.numero;
+  delete prop.numeroLegado;
+  return assinatura(JSON.stringify({ p:S.p, prop:prop, modo:S.modo }));
+}
+/* O número na tela: o emitido, se for a mesma simulação, ou o próximo livre. */
+function atualizarNumero(){
+  var reg = registroDe(S.prop.numero);
+  // registro antigo, sem assinatura, nunca e reaproveitado
+  if (reg && reg.assinatura && reg.assinatura === assinaturaSimulacao()) return;
+  S.prop.numero = proximoLivre();
+}
+/* Grava a proposta no histórico. Chamado ao gerar o PDF. */
 function registrarProposta(c){
-  if (jaEmitida(S.prop.numero)) return false;
+  sincronizarNum();                      // outra aba pode ter emitido enquanto esta estava aberta
+  var ass = assinaturaSimulacao();
+  var reg = registroDe(S.prop.numero);
+  if (reg && reg.assinatura && reg.assinatura === ass) return false;   // reimpressão: mesmo número
+  var ano = anoNumeracao();
+  var numero = proximoLivre(ano);
+  S.prop.numero = numero;
+  S.num.seqPorAno[ano] = Number(RE_NUM.exec(numero)[2]);
   S.num.historico.unshift({
-    numero: S.prop.numero,
+    numero: numero,
     cliente: S.prop.cliente || "(sem cliente)",
     data: S.prop.data || hojeBR(),
+    emitidoEm: new Date().toISOString(),
     produto: S.p.produto || "",
     quantidade: c ? qty(c.qtd) + " " + u() : "",
     valor: c ? money(c.totalCliente) : "",
-    modalidade: S.modo === "co" ? "Conta e ordem" : "Direta"
+    modalidade: S.modo === "co" ? "Conta e ordem" : "Direta",
+    assinatura: ass
   });
-  if (S.num.historico.length > 200) S.num.historico.length = 200;
   salvarNum();
   return true;
 }
@@ -165,13 +236,13 @@ var NUMF = { ptax:4, preferencia:0, nVolumes:0, qtdPorVolume:0, pesoPorVolume:3,
   cofinsImp:2, adicCofins:2, afrmm:2, siscomex:2, antidumping:4, icmsImp:2, despachante:2,
   armazenagem:2, outras:2, preco:4, icmsVenda:2, pisVenda:2, cofinsVenda:2, ipiSaida:2,
   comissao:2, irpjCsll:2, despDedutiveis:2, margemAlvo:2, tradingPct:2, tradingFixo:2,
-  icmsImpCO:2, icmsVendaCO:2 };
+  icmsImpCO:2, icmsVendaCO:2, anoApuracao:0, cbs:4, ibsUF:4, ibsMun:4, isImp:2 };
 
-/* Carregar somente depois de definir a precisao numerica. */
-var S = { p:normalizar(load("epic_params", DEFAULTS)), prop:load("epic_prop", PROP_DEF),
-          forn:loadForn(), fornAtivo:"A",
-          num:carregarNum(),
-          tab:"resumo", modo:"direta", versaoCliente:true };
+/* Carregar somente depois de definir a precisão numérica. */
+var S = { p:loadParams(), prop:load("epic_prop", PROP_DEF), forn:loadForn(), fornAtivo:"A",
+          num:carregarNum(), tab:"resumo", modo:"direta", versaoCliente:true };
+if (S.prop.modalidadeSimulacao === "co") S.modo = "co";
+delete S.prop.modalidadeSimulacao;
 
 /* Interpreta o texto digitado sabendo quantas casas decimais o campo aceita. */
 function parseField(txt, dec){
@@ -188,7 +259,11 @@ function parseField(txt, dec){
       var vezes = s.split(sep).length - 1;      // repetido = milhar
       var ini = s.slice(0, dp).replace(/[.,]/g, "");
       var fim = s.slice(dp + 1).replace(/[.,]/g, "");
-      s = (vezes > 1) ? (ini + fim) : (ini + "." + fim);
+      // "1.650" num campo de ate 2 casas: no Brasil o ponto com 3 digitos e milhar.
+      // "0.125" e "0,125" continuam decimais (parte inteira zero ou virgula).
+      var milharPonto = sep === "." && vezes === 1 && dec < 3 && fim.length === 3
+                        && ini !== "" && Number(ini) !== 0;
+      s = (vezes > 1 || milharPonto) ? (ini + fim) : (ini + "." + fim);
     }
   }
   var x = parseFloat(s);
@@ -199,8 +274,14 @@ function parseField(txt, dec){
 /* Formato de exibicao, com separador de milhar. Se o resultado sair com ponto de
    milhar e nenhuma virgula, forca as casas decimais: sem isso "1650" viraria
    "1.650" e a releitura seguinte devolveria 1,65. */
+function numeroArmazenado(v, dec){
+  // Um ponto decimal no estado canônico continua decimal, inclusive nos dados antigos.
+  if (dec > 0 && /^-?\d+(?:\.\d+)?$/.test(String(v))) return num(v);
+  return parseField(v, dec);
+}
+
 function fmtNum(v, dec){
-  var x = parseField(v, dec);
+  var x = numeroArmazenado(v, dec);
   var s = x.toLocaleString("pt-BR", {minimumFractionDigits:0, maximumFractionDigits:dec});
   if (dec > 0 && s.indexOf(".") >= 0 && s.indexOf(",") < 0){
     s = x.toLocaleString("pt-BR", {minimumFractionDigits:2, maximumFractionDigits:dec});
@@ -212,7 +293,7 @@ function fmtNum(v, dec){
    E o que fica guardado no estado, para o num() nunca ficar ambiguo. */
 function normalizar(obj){
   for (var k in NUMF){
-    if (obj[k] !== undefined) obj[k] = String(parseField(obj[k], NUMF[k]));
+    if (obj[k] !== undefined) obj[k] = String(numeroArmazenado(obj[k], NUMF[k]));
   }
   return obj;
 }
@@ -241,7 +322,26 @@ function esc(s){ return String(s===undefined||s===null?"":s)
   .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
 
 /* ============================ CALCULO ============================ */
-function compute(p){
+/* Regime tributario conforme o ano em que a carga e desembaracada e vendida.
+   2026 e ano-teste: CBS 0,9% e IBS 0,1% compensados com PIS/COFINS, entao o
+   custo segue a regra antiga. De 2027 em diante PIS/COFINS deixam de existir,
+   o IPI vai a zero (salvo produto com IPI mantido) e o ICMS cai aos poucos. */
+var FATOR_ICMS = { 2026:1, 2027:1, 2028:1, 2029:0.9, 2030:0.8, 2031:0.7, 2032:0.6, 2033:0 };
+function regime(p){
+  var ano = Math.round(num(p.anoApuracao)) || 2026;
+  if (ano < 2026) ano = 2026;
+  if (ano > 2033) ano = 2033;
+  var novo = ano >= 2027;
+  return { ano:ano, novo:novo, fatorIcms: FATOR_ICMS[ano],
+           ipi: !novo || num(p.ipiMantido) === 1,
+           aliqCbs: novo ? pc(p.cbs) : 0,
+           aliqIbs: novo ? pc(p.ibsUF) + pc(p.ibsMun) : 0,
+           aliqIs: novo ? pc(p.isImp) : 0,
+           cred: num(p.ibsCbsCreditavel) === 1 };
+}
+
+function compute(p, modo){
+  var R = regime(p);
   var ptax = num(p.ptax), nVol = num(p.nVolumes);
   var qtd = num(p.qtdPorVolume) * nVol;
   var peso = num(p.pesoPorVolume) * nVol;
@@ -255,31 +355,43 @@ function compute(p){
   var prefer = Math.max(0, Math.min(100, num(p.preferencia)))/100;
   var iiAliq = pc(p.ii) * (1 - prefer);
   var ii = va * iiAliq;
-  var ipiImp = (va + ii) * pc(p.ipiImp);
-  var pisImp = va * pc(p.pisImp);
-  var cofinsImp = va * pc(p.cofinsImp);
-  var adicCofins = va * pc(p.adicCofins);
+  // Imposto Seletivo: base simplificada VA + II. Nao gera credito.
+  var isImp = (va + ii) * R.aliqIs;
+  var ipiImp = R.ipi ? (va + ii) * pc(p.ipiImp) : 0;
+  var pisImp = R.novo ? 0 : va * pc(p.pisImp);
+  var cofinsImp = R.novo ? 0 : va * pc(p.cofinsImp);
+  var adicCofins = R.novo ? 0 : va * pc(p.adicCofins);
   var afrmm = freteBRL * pc(p.afrmm);
   var siscomex = num(p.siscomex);
   var antidumping = num(p.antidumping) * peso * ptax;
-  var subFed = ii + ipiImp + pisImp + cofinsImp + adicCofins + afrmm + siscomex + antidumping;
+  var subFed = ii + isImp + ipiImp + pisImp + cofinsImp + adicCofins + afrmm + siscomex + antidumping;
 
+  // IBS e CBS na importacao (LC 214/2025): valor aduaneiro + II + IS + taxas,
+  // AFRMM e direitos. Ficam fora IPI, ICMS, ISS, o proprio IBS e a CBS.
+  var baseIbsCbsImp = R.novo ? va + ii + isImp + afrmm + siscomex + antidumping : 0;
+  var cbsImp = baseIbsCbsImp * R.aliqCbs;
+  var ibsImp = baseIbsCbsImp * R.aliqIbs;
+  var ibsCbsImp = cbsImp + ibsImp;
+  var credIbsCbsImp = R.cred ? ibsCbsImp : 0;
+
+  // IBS e CBS nao entram na base do ICMS (cobrados por fora)
   var baseIcms = va + subFed;
-  function grossUp(r){ return (r >= 1 || r <= 0) ? (r<=0?0:0) : baseIcms * r / (1 - r); }
+  function grossUp(r){ return (r >= 1 || r <= 0) ? 0 : baseIcms * r / (1 - r); }
 
   var freteNacTotal = num(p.freteNacional) * nVol;
-  // frete do porto ate o cliente, pago por ele direto \u00e0 transportadora:
-  // fica fora da base de impostos, do custo e do resultado. Entra s\u00f3 como
-  // informa\u00e7\u00e3o de custo unit\u00e1rio para o cliente.
+  // frete do porto ate o cliente, pago por ele direto à transportadora:
+  // fica fora da base de impostos, do custo e do resultado. Entra só como
+  // informação de custo unitário para o cliente.
   var freteClienteTotal = num(p.freteCliente) * nVol;
   var freteClienteUnit = qtd ? freteClienteTotal / qtd : 0;
   var armazTotal = num(p.armazenagem) * nVol;
 
-  var icmsImpD = grossUp(pc(p.icmsImp));
+  var aliqIcmsImpD = pc(p.icmsImp) * R.fatorIcms;
+  var icmsImpD = grossUp(aliqIcmsImpD);
   var despLocaisD = num(p.despachante) + armazTotal + num(p.outras) + freteNacTotal;
-  var desembolsadoD = va + subFed + icmsImpD + despLocaisD;
+  var desembolsadoD = va + subFed + icmsImpD + ibsCbsImp + despLocaisD;
   var credIcmsD = icmsImpD * num(p.icmsImpCreditavel);
-  var custoLiqD = desembolsadoD - ipiImp - pisImp - cofinsImp - credIcmsD;
+  var custoLiqD = desembolsadoD - ipiImp - pisImp - cofinsImp - credIcmsD - credIbsCbsImp;
 
   var inclusas = num(p.despesasInclusas) === 1;
   var servicoTrading = va * pc(p.tradingPct) + num(p.tradingFixo) * nVol;   // taxa fixa por conteiner
@@ -291,40 +403,57 @@ function compute(p){
   var armazCO = inclusas ? 0 : armazTotal;
   var outrasCO = inclusas ? 0 : num(p.outras);
   var despLocaisCO = servicoEmpresa + despachanteCO + armazCO + outrasCO + freteNacTotal;
-  var icmsImpCO = grossUp(pc(p.icmsImpCO));
+  var aliqIcmsImpCO = pc(p.icmsImpCO) * R.fatorIcms;
+  var icmsImpCO = grossUp(aliqIcmsImpCO);
   var credIcmsCO = icmsImpCO * num(p.icmsImpCOCreditavel);
-  var credServico = servicoEmpresa * (pc(p.pisVenda) + pc(p.cofinsVenda)) * num(p.creditarServico);
-  var desembolsadoCO = va + subFed + icmsImpCO + despLocaisCO;
-  var custoLiqCO = desembolsadoCO - ipiImp - pisImp - cofinsImp - credIcmsCO - credServico;
+  // servico da trading: ate 2026, credito de PIS/COFINS discutivel (campo);
+  // a partir de 2027 a trading destaca IBS/CBS por fora e o adquirente credita.
+  var ibsCbsServico = R.novo ? servicoEmpresa * (R.aliqCbs + R.aliqIbs) : 0;
+  var credServico = R.novo ? (R.cred ? ibsCbsServico : 0)
+                           : servicoEmpresa * (pc(p.pisVenda) + pc(p.cofinsVenda)) * num(p.creditarServico);
+  var desembolsadoCO = va + subFed + icmsImpCO + ibsCbsImp + ibsCbsServico + despLocaisCO;
+  var custoLiqCO = desembolsadoCO - ipiImp - pisImp - cofinsImp - credIcmsCO - credIbsCbsImp - credServico;
 
   var preco = num(p.preco);
   var receita = preco * qtd;
-  var ipiNF = receita * pc(p.ipiSaida);
-  var totalCliente = receita + ipiNF;
+  var ipiNF = R.ipi ? receita * pc(p.ipiSaida) : 0;
   var comissao = receita * pc(p.comissao);
   var freteVendaTotal = num(p.freteVenda) * qtd;
   var dedut = num(p.despDedutiveis);
   var tema69 = num(p.tema69) === 1;
+  var pisV = R.novo ? 0 : pc(p.pisVenda), cofinsV = R.novo ? 0 : pc(p.cofinsVenda);
 
-  function venda(aliqIcms, custoLiq, credIcms){
+  function venda(aliqIcms, custoLiq, credIcms, credIbsCbs){
     var icms = receita * aliqIcms;
     var basePC = tema69 ? (receita - icms) : receita;
-    var pis = basePC * pc(p.pisVenda);
-    var cofins = basePC * pc(p.cofinsVenda);
+    var pis = basePC * pisV;
+    var cofins = basePC * cofinsV;
     var impostos = icms + pis + cofins;
+    // IBS e CBS: por fora do preco, base sem o ICMS. Nao reduzem o resultado:
+    // o cliente paga, a empresa abate o credito e recolhe a diferenca.
+    var baseIbsCbs = R.novo ? receita - icms : 0;
+    var cbsVenda = baseIbsCbs * R.aliqCbs;
+    var ibsVenda = baseIbsCbs * R.aliqIbs;
+    var debIbsCbs = cbsVenda + ibsVenda;
+    var totalCli = receita + ipiNF + debIbsCbs;
     var lair = receita - impostos - custoLiq - comissao - freteVendaTotal;
     var base = Math.max(0, lair - dedut);
     var ir = base * pc(p.irpjCsll);
     var liquido = lair - dedut - ir;
-    var fatorPC = (tema69 ? (1 - aliqIcms) : 1) * (pc(p.pisVenda) + pc(p.cofinsVenda));
+    var fatorPC = (tema69 ? (1 - aliqIcms) : 1) * (pisV + cofinsV);
     var denom = 1 - aliqIcms - fatorPC - pc(p.comissao);
     var be = (qtd === 0 || denom <= 0) ? 0 : (custoLiq + freteVendaTotal) / (qtd * denom);
     var beFix = (qtd === 0 || denom <= 0) ? 0 : (custoLiq + freteVendaTotal + dedut) / (qtd * denom);
     var dAlvo = denom - pc(p.margemAlvo);
     var sug = (qtd === 0 || dAlvo <= 0) ? 0 : (custoLiq + freteVendaTotal) / (qtd * dAlvo);
+    var porFora = (R.ipi ? pc(p.ipiSaida) : 0) + (1 - aliqIcms) * (R.aliqCbs + R.aliqIbs);
     return { icms:icms, pis:pis, cofins:cofins, impostos:impostos, basePC:basePC,
+      aliqIcmsVenda:aliqIcms, baseIbsCbs:baseIbsCbs, cbsVenda:cbsVenda, ibsVenda:ibsVenda,
+      debIbsCbs:debIbsCbs, credIbsCbs:credIbsCbs, totalCliente:totalCli,
+      ibsCbsRecolher: Math.max(0, debIbsCbs - credIbsCbs),
+      ibsCbsSaldoCredor: Math.max(0, credIbsCbs - debIbsCbs),
       lair:lair, base:base, ir:ir, liquido:liquido, be:be, beFixos:beFix,
-      sugerido:sug, sugeridoComIpi:sug*(1+pc(p.ipiSaida)), denom:denom,
+      sugerido:sug, sugeridoComIpi:sug*(1+porFora), fatorPorFora:porFora, denom:denom,
       margemOp: receita? lair/receita : 0, margemLiq: receita? liquido/receita : 0,
       lucroUnit: qtd? liquido/qtd : 0, lucroVolume: nVol? liquido/nVol : 0,
       markup: custoLiq? receita/custoLiq : 0,
@@ -332,34 +461,37 @@ function compute(p){
       credIcms: credIcms, saldoCredorIcms: Math.max(0, credIcms - icms) };
   }
 
-  var D = venda(pc(p.icmsVenda), custoLiqD, credIcmsD);
-  var CO = venda(pc(p.icmsVendaCO), custoLiqCO, credIcmsCO);
+  var D = venda(pc(p.icmsVenda) * R.fatorIcms, custoLiqD, credIcmsD, credIbsCbsImp);
+  var CO = venda(pc(p.icmsVendaCO) * R.fatorIcms, custoLiqCO, credIcmsCO, credIbsCbsImp + (R.novo ? credServico : 0));
+  var atual = (modo === "co") ? CO : D;
 
   function precoPara(margem, aliqIcms, custoLiq){
-    var fatorPC = (tema69 ? (1 - aliqIcms) : 1) * (pc(p.pisVenda) + pc(p.cofinsVenda));
+    var fatorPC = (tema69 ? (1 - aliqIcms) : 1) * (pisV + cofinsV);
     var d = 1 - aliqIcms - fatorPC - pc(p.comissao) - margem;
     return (qtd === 0 || d <= 0) ? 0 : (custoLiq + freteVendaTotal) / (qtd * d);
   }
 
-  return { qtd:qtd, peso:peso, fobUSD:fobUSD, nVol:nVol, ptax:ptax,
+  return { regime:R, qtd:qtd, peso:peso, fobUSD:fobUSD, nVol:nVol, ptax:ptax,
     va:va, fobBRL:fobBRL, freteBRL:freteBRL, seguroBRL:seguroBRL,
-    ii:ii, iiAliq:iiAliq, prefer:prefer, ipiImp:ipiImp, pisImp:pisImp, cofinsImp:cofinsImp,
+    ii:ii, iiAliq:iiAliq, prefer:prefer, isImp:isImp, ipiImp:ipiImp, pisImp:pisImp, cofinsImp:cofinsImp,
     adicCofins:adicCofins, afrmm:afrmm, siscomex:siscomex, antidumping:antidumping, subFed:subFed,
+    baseIbsCbsImp:baseIbsCbsImp, cbsImp:cbsImp, ibsImp:ibsImp, ibsCbsImp:ibsCbsImp, credIbsCbsImp:credIbsCbsImp,
     baseIcms:baseIcms, freteNacTotal:freteNacTotal, armazTotal:armazTotal,
     freteClienteTotal:freteClienteTotal, freteClienteUnit:freteClienteUnit,
-    receita:receita, ipiNF:ipiNF, totalCliente:totalCliente, comissao:comissao,
+    receita:receita, ipiNF:ipiNF, totalCliente:atual.totalCliente,
+    cbsVenda:atual.cbsVenda, ibsVenda:atual.ibsVenda, comissao:comissao,
     freteVendaTotal:freteVendaTotal, preco:preco, tema69:tema69,
     ipiSaldoCredor: Math.max(0, ipiImp - ipiNF), ipiLiquido: ipiNF - ipiImp,
-    direta: Object.assign({ icmsImp:icmsImpD, despLocais:despLocaisD, desembolsado:desembolsadoD,
-      credIcms:credIcmsD, custoLiq:custoLiqD, credServico:0,
+    direta: Object.assign({ icmsImp:icmsImpD, aliqIcmsImp:aliqIcmsImpD, despLocais:despLocaisD, desembolsado:desembolsadoD,
+      credIcms:credIcmsD, custoLiq:custoLiqD, credServico:0, ibsCbsServico:0,
       custoDesembUnit: qtd? desembolsadoD/qtd : 0, custoLiqUnit: qtd? custoLiqD/qtd : 0,
       custoLiqTon: peso? custoLiqD/peso : 0, custoLiqVolume: nVol? custoLiqD/nVol : 0,
       despachante:num(p.despachante), armazenagem:armazTotal, outras:num(p.outras),
       servicoTrading:0 }, D),
     tradingCli:tradingCli, servicoTradingTotal:servicoTrading,
-    co: Object.assign({ icmsImp:icmsImpCO, servicoTrading:servicoEmpresa, servicoTotal:servicoTrading, despachante:despachanteCO,
+    co: Object.assign({ icmsImp:icmsImpCO, aliqIcmsImp:aliqIcmsImpCO, servicoTrading:servicoEmpresa, servicoTotal:servicoTrading, despachante:despachanteCO,
       armazenagem:armazCO, outras:outrasCO, despLocais:despLocaisCO, desembolsado:desembolsadoCO,
-      credIcms:credIcmsCO, credServico:credServico, custoLiq:custoLiqCO,
+      credIcms:credIcmsCO, credServico:credServico, ibsCbsServico:ibsCbsServico, custoLiq:custoLiqCO,
       custoDesembUnit: qtd? desembolsadoCO/qtd : 0, custoLiqUnit: qtd? custoLiqCO/qtd : 0,
       custoLiqTon: peso? custoLiqCO/peso : 0, custoLiqVolume: nVol? custoLiqCO/nVol : 0 }, CO),
     precoPara: precoPara };
@@ -393,6 +525,7 @@ function fld(key, label, o){
       + ' value="' + v + '" spellcheck="false"></span>';
   }
   return '<div class="'+cls+'"><label>'+esc(label)+'</label>'+input
+    + (o.suffix && !o.options ? '' : '')
     + (o.hint? '<span class="hint">'+esc(o.hint)+'</span>' : '') + '</div>';
 }
 function fldSuf(key, label, suffix, o){
@@ -418,18 +551,43 @@ function ctx(c){
   var p = S.p;
   return (p.produto||"Produto") + " \u00b7 NCM " + (p.ncm||"\u2014") + " \u00b7 " + qty(c.qtd) + " " + u()
     + " \u00b7 " + qty(c.nVol) + (num(p.nVolumes)===1?" cont\u00eainer":" cont\u00eaineres")
-    + " \u00b7 " + (S.modo==="direta"?"Importa\u00e7\u00e3o direta":"Conta e ordem");
+    + " \u00b7 " + (S.modo==="direta"?"Importa\u00e7\u00e3o direta":"Conta e ordem")
+    + " \u00b7 Regime " + c.regime.ano + (c.regime.novo && c.regime.ano <= 2028 ? "\u201328" : "");
 }
 function u(){ return S.p.unidade || "un"; }
 function M(c){ return S.modo === "direta" ? c.direta : c.co; }
+
+/* ---- reforma tributaria: textos e somas reaproveitados pelas telas ---- */
+function nomeRegime(R){
+  if (!R.novo) return "2026 \u2014 ano-teste, regra antiga";
+  if (R.ano <= 2028) return "2027\u20132028 \u2014 CBS plena, IBS 0,1%";
+  if (R.ano < 2033) return R.ano + " \u2014 ICMS a " + brl(R.fatorIcms*100,0) + "%";
+  return "2033 \u2014 s\u00f3 IBS e CBS";
+}
+function credTotal(c, m){
+  return c.ipiImp + c.pisImp + c.cofinsImp + m.credIcms + c.credIbsCbsImp + (m.credServico || 0);
+}
+/* "com IPI", "com CBS/IBS" ou os dois, conforme o que vai por fora do preco */
+/* "sem IPI" ou "sem CBS/IBS": o que o preco de venda informado nao inclui */
+function rotSem(c){
+  var R = c.regime;
+  if (!R.novo) return "sem IPI";
+  return R.ipi ? "sem IPI, CBS e IBS" : "sem CBS/IBS";
+}
+function rotPorFora(c){
+  var R = c.regime, itens = [];
+  if (c.ipiNF > 0) itens.push("IPI");
+  if (R.novo && (R.aliqCbs + R.aliqIbs) > 0) itens.push("CBS/IBS");
+  return itens.length ? "com " + itens.join(" e ") : "sem tributos por fora";
+}
 
 function viewResumo(c){
   var d = c.direta, o = c.co, un = u();
   var linhas = [
     ["Custo l\u00edquido total da mercadoria", money(d.custoLiq), money(o.custoLiq), o.custoLiq-d.custoLiq, true, false],
     ["Custo l\u00edquido por "+un, money(d.custoLiqUnit,4), money(o.custoLiqUnit,4), o.custoLiqUnit-d.custoLiqUnit, true, false],
-    ["Receita bruta (s/ IPI)", money(c.receita), money(c.receita), 0, false, false],
-    ["Valor total a pagar pelo cliente", money(c.totalCliente), money(c.totalCliente), 0, false, false],
+    ["Receita bruta (" + rotSem(c) + ")", money(c.receita), money(c.receita), 0, false, false],
+    ["Valor total a pagar pelo cliente", money(d.totalCliente), money(o.totalCliente), o.totalCliente-d.totalCliente, false, false],
     ["LAIR \u2014 lucro antes do IR", money(d.lair), money(o.lair), o.lair-d.lair, false, false],
     ["Lucro l\u00edquido da opera\u00e7\u00e3o", money(d.liquido), money(o.liquido), o.liquido-d.liquido, false, false],
     ["Margem l\u00edquida sobre a receita", perc(d.margemLiq), perc(o.margemLiq), o.margemLiq-d.margemLiq, false, true],
@@ -442,9 +600,11 @@ function viewResumo(c){
     + '<span class="hero-lb">Valor total a pagar pelo cliente</span>'
     + '<strong class="hero-v">' + money(c.totalCliente) + '</strong>'
     + '<span class="hero-sub">' + qty(c.qtd) + ' ' + esc(un) + ' \u00d7 ' + money(c.preco,4)
-    + (num(S.p.ipiSaida)>0 ? ' + IPI destacado ' + money(c.ipiNF) : ' \u00b7 sem IPI destacado') + '</span></div>'
+    + (c.ipiNF>0 ? ' + IPI ' + money(c.ipiNF) : '')
+    + (c.regime.novo ? ' + CBS ' + money(c.cbsVenda) + ' + IBS ' + money(c.ibsVenda) : '')
+    + (c.ipiNF<=0 && !c.regime.novo ? ' \u00b7 sem IPI destacado' : '') + '</span></div>'
     + '<div class="hero-side">'
-    + '<div><span>Pre\u00e7o por '+esc(un)+' com IPI</span><strong>' + money(c.qtd? c.totalCliente/c.qtd : 0,4) + '</strong></div>'
+    + '<div><span>Pre\u00e7o por '+esc(un)+' '+rotPorFora(c)+'</span><strong>' + money(c.qtd? c.totalCliente/c.qtd : 0,4) + '</strong></div>'
     + '<div><span>Custo l\u00edquido por '+esc(un)+'</span><strong>' + money(M(c).custoLiqUnit,4) + '</strong></div>'
     + '<div><span>Lucro l\u00edquido</span><strong>' + money(M(c).liquido) + '</strong></div>'
     + '</div></div>';
@@ -467,7 +627,14 @@ function viewResumo(c){
     + '<div><b>Saldo credor de ICMS</b><p>Se o ICMS de entrada superar o da sa\u00edda, o cr\u00e9dito n\u00e3o \u00e9 absorvido e vira caixa parado, sem prazo de realiza\u00e7\u00e3o.</p></div>'
     + '<div><b>IPI \u00e9 neutro</b><p>Tratado por fora: n\u00e3o \u00e9 receita, custo nem despesa. A apura\u00e7\u00e3o fica em memorando'
     + (c.ipiSaldoCredor>0 ? '. Aten\u00e7\u00e3o: h\u00e1 ' + money(c.ipiSaldoCredor) + ' de cr\u00e9dito de IPI que a sa\u00edda n\u00e3o absorve.' : '.') + '</p></div>'
-    + '<div><b>Validar antes de fechar</b><p>II no Classif e preferência do acordo de origem, IPI na TIPI, antidumping por produtor, taxa Siscomex e o termo do benef\u00edcio de ICMS.</p></div>'
+    + '<div><b>Regime tribut\u00e1rio: ' + esc(nomeRegime(c.regime)) + '</b><p>'
+    + (c.regime.novo
+        ? 'PIS/COFINS extintos. CBS ' + perc(c.regime.aliqCbs) + ' e IBS ' + perc(c.regime.aliqIbs)
+          + ' cobrados por fora: entram no valor pago pelo cliente e n\u00e3o reduzem o resultado. IPI '
+          + (c.regime.ipi ? 'mantido.' : 'zerado.') + (c.regime.fatorIcms < 1 ? ' ICMS a ' + brl(c.regime.fatorIcms*100,0) + '% da al\u00edquota.' : '')
+        : 'Ano-teste: CBS 0,9% e IBS 0,1% compensados com PIS/COFINS, sem custo adicional. Mude o ano na aba Par\u00e2metros para simular 2027 em diante.')
+    + '</p></div>'
+    + '<div><b>Validar antes de fechar</b><p>II no Classif e preferência do acordo de origem, IPI na TIPI, antidumping por produtor, taxa Siscomex, o termo do benef\u00edcio de ICMS e a al\u00edquota da CBS fixada pelo Senado.</p></div>'
     + '</div>';
   return h;
 }
@@ -486,6 +653,31 @@ function viewParametros(c){
   var SN = [["1","Sim"],["0","N\u00e3o"]];
   var h = head("Par\u00e2metros da simula\u00e7\u00e3o", ctx(c));
   h += sec(null, "Preencha os campos amarelos", "Os resultados das outras abas recalculam na hora. Use v\u00edrgula ou ponto \u2014 o campo se reformata sozinho ao sair dele, mostrando exatamente o valor que foi entendido.");
+  var R = c.regime;
+  h += sec("0","Regime tribut\u00e1rio \u2014 reforma do consumo",
+    "Escolha o ano em que a carga ser\u00e1 desembara\u00e7ada e vendida. O ano liga e desliga PIS/COFINS, IPI, CBS, IBS e a redu\u00e7\u00e3o do ICMS em todas as abas.");
+  h += '<div class="grid">'
+    + fld("anoApuracao","Ano de apura\u00e7\u00e3o",{options:[
+        ["2026","2026 \u2014 ano-teste, regra antiga"],
+        ["2027","2027\u20132028 \u2014 CBS plena, IBS 0,1%, PIS/COFINS extintos"],
+        ["2029","2029 \u2014 ICMS a 90%"],["2030","2030 \u2014 ICMS a 80%"],
+        ["2031","2031 \u2014 ICMS a 70%"],["2032","2032 \u2014 ICMS a 60%"],
+        ["2033","2033 \u2014 fim do ICMS, s\u00f3 IBS e CBS"]],
+        wide:true, hint:"O fato gerador \u00e9 o desembara\u00e7o. Carga que chega em 2027 j\u00e1 segue a regra nova, mesmo com proposta emitida em 2026"})
+    + fldSuf("cbs","CBS","%",{dec:4,hint:"2027: refer\u00eancia do TCU 11,3% menos 0,1 p.p. = 11,2%. Conferir a resolu\u00e7\u00e3o do Senado (prazo 15/12/2026)"})
+    + fldSuf("ibsUF","IBS estadual","%",{dec:4,hint:"0,05% em 2027 e 2028. De 2029 em diante, al\u00edquota do estado de destino"})
+    + fldSuf("ibsMun","IBS municipal","%",{dec:4,hint:"0,05% em 2027 e 2028. De 2029 em diante, al\u00edquota do munic\u00edpio de destino"})
+    + fldSuf("isImp","Imposto Seletivo na importa\u00e7\u00e3o","%",{hint:"S\u00f3 para bens da lista do IS. Base simplificada: VA + II. N\u00e3o gera cr\u00e9dito"})
+    + fld("ibsCbsCreditavel","IBS/CBS da importa\u00e7\u00e3o geram cr\u00e9dito?",{options:SN,hint:"N\u00e3o cumulatividade plena: Sim, salvo uso e consumo pessoal"})
+    + fld("ipiMantido","Produto mant\u00e9m IPI ap\u00f3s 2026?",{options:SN,hint:"S\u00f3 bens que tamb\u00e9m s\u00e3o industrializados na Zona Franca de Manaus"})
+    + '</div>';
+  h += '<div class="calcbar">'
+    + '<span>Regime<b>' + esc(nomeRegime(R)) + '</b></span>'
+    + '<span>PIS/COFINS<b>' + (R.novo ? "extintos" : "em vigor") + '</b></span>'
+    + '<span>IPI<b>' + (R.ipi ? "em vigor" : "zerado") + '</b></span>'
+    + '<span>CBS + IBS<b>' + (R.novo ? perc(R.aliqCbs + R.aliqIbs) + " por fora" : "teste, compensado") + '</b></span>'
+    + '<span>ICMS<b>' + brl(R.fatorIcms*100,0) + '% da al\u00edquota</b></span></div>';
+  var so26 = R.novo ? " \u00b7 Extinto no regime escolhido" : " \u00b7 S\u00f3 at\u00e9 2026";
   h += sec("1","Identifica\u00e7\u00e3o e carga");
   h += '<div class="grid">'
     + fld("produto","Produto / descri\u00e7\u00e3o",{wide:true})
@@ -511,14 +703,14 @@ function viewParametros(c){
   h += sec("3","Tributos de nacionaliza\u00e7\u00e3o");
   h += '<div class="grid">'
     + fldSuf("ii","II \u2014 Imposto de Importa\u00e7\u00e3o","%",{hint:"Al\u00edquota cheia da TEC. A prefer\u00eancia do bloco 1 reduz sobre esta"})
-    + fldSuf("ipiImp","IPI importa\u00e7\u00e3o","%",{hint:"Base = VA + II. Recuper\u00e1vel"})
-    + fldSuf("pisImp","PIS-Importa\u00e7\u00e3o","%",{hint:"Regra geral 2,10%"})
-    + fldSuf("cofinsImp","COFINS-Importa\u00e7\u00e3o","%",{hint:"Regra geral 9,65%, sem o adicional"})
-    + fldSuf("adicCofins","Adicional COFINS-Importa\u00e7\u00e3o","%",{hint:"\u00a721-A: 0,8% em 2025, 0,6% em 2026, 0,4% em 2027. N\u00e3o gera cr\u00e9dito (STF Tema 1047)"})
+    + fldSuf("ipiImp","IPI importa\u00e7\u00e3o","%",{hint:"Base = VA + II. Recuper\u00e1vel" + (R.ipi ? "" : " \u00b7 Zerado no regime escolhido")})
+    + fldSuf("pisImp","PIS-Importa\u00e7\u00e3o","%",{hint:"Regra geral 2,10%" + so26})
+    + fldSuf("cofinsImp","COFINS-Importa\u00e7\u00e3o","%",{hint:"Regra geral 9,65%, sem o adicional" + so26})
+    + fldSuf("adicCofins","Adicional COFINS-Importa\u00e7\u00e3o","%",{hint:"0,6% em 2026. N\u00e3o gera cr\u00e9dito (STF Tema 1047)" + so26})
     + fldSuf("afrmm","AFRMM sobre o frete mar\u00edtimo","%",{hint:"8% em longo curso"})
     + fldSuf("siscomex","Taxa Siscomex/DUIMP","R$")
     + fldSuf("antidumping","Antidumping","US$/t",{hint:"Varia por produtor e origem",dec:4})
-    + fldSuf("icmsImp","ICMS-importa\u00e7\u00e3o \u2014 al\u00edquota","%",{hint:"Calculado por dentro (gross-up)"})
+    + fldSuf("icmsImp","ICMS-importa\u00e7\u00e3o \u2014 al\u00edquota","%",{hint:"Calculado por dentro (gross-up)" + (R.fatorIcms < 1 ? " \u00b7 Aplicada a " + brl(R.fatorIcms*100,0) + "% no regime escolhido" : "")})
     + fld("icmsImpCreditavel","ICMS-importa\u00e7\u00e3o \u00e9 credit\u00e1vel?",{options:SN,hint:"Em regime incentivado normalmente n\u00e3o"})
     + '</div>';
   h += sec("4","Despesas aduaneiras e locais");
@@ -529,12 +721,12 @@ function viewParametros(c){
     + '</div>';
   h += sec("5","Venda");
   h += '<div class="grid">'
-    + fldSuf("preco","Pre\u00e7o de venda por "+un+" (sem IPI)","R$",{dec:4})
+    + fldSuf("preco","Pre\u00e7o de venda por "+un+" ("+rotSem(c)+")","R$",{dec:4,hint: c.regime.novo ? "Pre\u00e7o sem os tributos por fora: CBS e IBS s\u00e3o somados na nota" : ""})
     + fldSuf("icmsVenda","ICMS sobre a venda","%",{hint:"4% interestadual para importado \u2014 Res. Senado 13/2012"})
-    + fldSuf("pisVenda","PIS sobre a venda","%")
-    + fldSuf("cofinsVenda","COFINS sobre a venda","%")
-    + fld("tema69","Excluir o ICMS da base de PIS/COFINS?",{options:SN,hint:"STF Tema 69 (RE 574.706). Manter Sim"})
-    + fldSuf("ipiSaida","IPI na sa\u00edda","%",{hint:"Cobrado do cliente por fora"})
+    + fldSuf("pisVenda","PIS sobre a venda","%",{hint:"Regime n\u00e3o cumulativo 1,65%" + so26})
+    + fldSuf("cofinsVenda","COFINS sobre a venda","%",{hint:"Regime n\u00e3o cumulativo 7,60%" + so26})
+    + fld("tema69","Excluir o ICMS da base de PIS/COFINS?",{options:SN,hint:"STF Tema 69 (RE 574.706). Manter Sim" + so26 + ". IBS/CBS j\u00e1 excluem o ICMS da base"})
+    + fldSuf("ipiSaida","IPI na sa\u00edda","%",{hint:"Cobrado do cliente por fora" + (R.ipi ? "" : " \u00b7 Zerado no regime escolhido")})
     + fldSuf("comissao","Comiss\u00e3o sobre venda","%")
     + fldSuf("irpjCsll","IRPJ + CSLL sobre o lucro","%",{hint:"Simplifica\u00e7\u00e3o: 15% + adicional 10% + CSLL 9%"})
     + fldSuf("despDedutiveis","Despesas dedut\u00edveis alocadas","R$",{hint:"Reduzem a base do IRPJ/CSLL, n\u00e3o entram no custo"})
@@ -552,159 +744,229 @@ function viewParametros(c){
           {options:[["0","A empresa \u2014 entra no custo"],["1","O cliente, direto \u00e0 trading"]],
            wide:true,
            hint:"Pago pelo cliente, a taxa sai do seu custo, da base de impostos e do resultado, e aparece no demonstrativo como valor que ele desembolsa"})
-    + fld("creditarServico","Creditar PIS/COFINS sobre o servi\u00e7o?",{options:SN,hint:"Posi\u00e7\u00e3o discut\u00edvel. Default conservador: n\u00e3o. S\u00f3 vale se a empresa pagar a taxa"})
+    + fld("creditarServico","Creditar PIS/COFINS sobre o servi\u00e7o?",{options:SN,hint: R.novo ? "Sem efeito no regime escolhido: a trading destaca CBS/IBS sobre o servi\u00e7o e o cr\u00e9dito \u00e9 autom\u00e1tico" : "Posi\u00e7\u00e3o discut\u00edvel. Default conservador: n\u00e3o. S\u00f3 vale se a empresa pagar a taxa"})
     + fld("despesasInclusas","Despesas j\u00e1 inclusas na taxa da trading?",{options:SN,hint:"Sim evita contar despachante e armazenagem duas vezes"})
     + '</div>';
   h += '<div class="actions no-print"><button class="btn ghost" id="btnReset">Restaurar valores padr\u00e3o</button></div>';
   h += '<p class="foot">Os par\u00e2metros ficam salvos neste navegador. Restaurar apaga o que foi digitado.</p>';
+
   return h;
 }
 
 function viewNacionalizacao(c){
-  var co = S.modo === "co", m = M(c), un = u(), p = S.p;
-  var h = head("Custo de nacionaliza\u00e7\u00e3o", ctx(c));
-  h += sec(null, co? "Conta e ordem \u2014 tributos recolhidos pela trading, \u00f4nus econ\u00f4mico do adquirente"
-                   : "Importa\u00e7\u00e3o direta \u2014 em nome pr\u00f3prio, com recursos pr\u00f3prios");
+  var co = S.modo === "co", m = M(c), un = u(), p = S.p, R = c.regime;
+  var h = head("Custo de nacionalização", ctx(c));
+  h += sec(null, co? "Conta e ordem — tributos recolhidos pela trading, ônus econômico do adquirente"
+                   : "Importação direta — em nome próprio, com recursos próprios");
   h += sec("A","Valor aduaneiro");
-  h += row("FOB total (R$)", money(c.fobBRL), {note:"US$ "+brl(c.fobUSD)+" \u00d7 "+brl(c.ptax,4)});
+  h += row("FOB total (R$)", money(c.fobBRL), {note:"US$ "+brl(c.fobUSD)+" × "+brl(c.ptax,4)});
   h += row("Frete internacional (R$)", money(c.freteBRL));
   h += row("Seguro internacional (R$)", money(c.seguroBRL));
-  h += row("Valor aduaneiro \u2014 VA (CIF)", money(c.va), {strong:true, note:"Base do II e do PIS/COFINS-Importa\u00e7\u00e3o"});
-  h += sec("B","Tributos federais e taxas");
-  h += row("II \u2014 Imposto de Importa\u00e7\u00e3o", money(c.ii),
-      {note: c.prefer>0 ? "Al\u00edquota efetiva "+perc(c.iiAliq)+" ap\u00f3s prefer\u00eancia de "+perc(c.prefer,0)+" ("+esc(p.origem)+"). N\u00e3o recuper\u00e1vel"
-                        : "N\u00e3o recuper\u00e1vel \u2014 vira custo"});
-  h += row("IPI importa\u00e7\u00e3o", money(c.ipiImp), {note:"Base = VA + II. Recuper\u00e1vel"});
-  h += row("PIS-Importa\u00e7\u00e3o", money(c.pisImp), {note:"Recuper\u00e1vel"});
-  h += row("COFINS-Importa\u00e7\u00e3o", money(c.cofinsImp), {note:"Recuper\u00e1vel"});
-  h += row("Adicional COFINS-Importa\u00e7\u00e3o", money(c.adicCofins), {note:"N\u00e3o gera cr\u00e9dito \u2014 STF Tema 1047"});
+  h += row("Valor aduaneiro — VA (CIF)", money(c.va), {strong:true,
+      note: R.novo ? "Base do II e ponto de partida da base do IBS/CBS" : "Base do II e do PIS/COFINS-Importação"});
+  h += sec("B","Tributos federais e taxas", R.novo ? "Regime " + nomeRegime(R) + ": PIS/COFINS-Importação e o adicional da COFINS não existem mais." : null);
+  h += row("II — Imposto de Importação", money(c.ii),
+      {note: c.prefer>0 ? "Alíquota efetiva "+perc(c.iiAliq)+" após preferência de "+perc(c.prefer,0)+" ("+esc(p.origem)+"). Não recuperável"
+                        : "Não recuperável — vira custo"});
+  if (R.novo) h += row("Imposto Seletivo", money(c.isImp), {note:"Não gera crédito. Zero para bens fora da lista do IS"});
+  if (R.ipi || c.ipiImp > 0) h += row("IPI importação", money(c.ipiImp), {note:"Base = VA + II. Recuperável"});
+  if (!R.novo){
+    h += row("PIS-Importação", money(c.pisImp), {note:"Recuperável"});
+    h += row("COFINS-Importação", money(c.cofinsImp), {note:"Recuperável"});
+    h += row("Adicional COFINS-Importação", money(c.adicCofins), {note:"Não gera crédito — STF Tema 1047"});
+  }
   h += row("AFRMM", money(c.afrmm));
   h += row("Taxa Siscomex/DUIMP", money(c.siscomex));
   h += row("Direito antidumping", money(c.antidumping));
   h += row("Subtotal federais + taxas", money(c.subFed), {strong:true});
-  h += sec("C","ICMS importa\u00e7\u00e3o", co? "Devido ao estado do adquirente ("+p.ufAdquirente+") \u2014 STF Tema 520."
-                                              : "Calculado por dentro sobre VA + federais.");
-  h += row("Base do ICMS-importa\u00e7\u00e3o (sem gross-up)", money(c.baseIcms));
-  h += row("ICMS-importa\u00e7\u00e3o (por dentro)", money(m.icmsImp), {strong:true});
-  h += row("\u00c9 credit\u00e1vel?", num(co? p.icmsImpCOCreditavel : p.icmsImpCreditavel)===1 ? "Sim \u2014 vira cr\u00e9dito" : "N\u00e3o \u2014 vira custo");
-  h += sec("D","Servi\u00e7o e despesas locais");
-  if (co) h += row("Servi\u00e7o da trading (% \u00d7 VA + fixo por cont\u00eainer)", money(c.co.servicoTrading),
-      {note:"Taxa fixa de " + money(num(p.tradingFixo)) + " \u00d7 " + qty(c.nVol) + " cont\u00eainer(es). Receita da trading \u00e9 o servi\u00e7o \u2014 IN SRF 247/2002"});
+  if (R.novo){
+    h += sec("B2","IBS e CBS na importação", "LC 214/2025. Base = valor aduaneiro + II + IS + taxas, AFRMM e direitos. IPI, ICMS, o IBS e a própria CBS ficam fora da base. Cobrados por fora.");
+    h += row("Base do IBS/CBS", money(c.baseIbsCbsImp));
+    h += row("CBS (" + perc(R.aliqCbs) + ")", money(c.cbsImp));
+    h += row("IBS (" + perc(R.aliqIbs) + ")", money(c.ibsImp), {note:"Devido ao local de entrega ao destinatário"});
+    h += row("Total IBS + CBS", money(c.ibsCbsImp), {strong:true,
+        note: R.cred ? "Gera crédito integral — sai do custo líquido" : "Sem crédito — vira custo"});
+  }
+  h += sec("C","ICMS importação", (co? "Devido ao estado do adquirente ("+p.ufAdquirente+") — STF Tema 520."
+                                              : "Calculado por dentro sobre VA + federais.")
+      + (R.fatorIcms < 1 ? " Alíquota reduzida a " + brl(R.fatorIcms*100,0) + "% pela transição: " + perc(m.aliqIcmsImp) + "." : "")
+      + (R.novo ? " IBS e CBS não entram na base." : ""));
+  h += row("Base do ICMS-importação (sem gross-up)", money(c.baseIcms));
+  h += row("ICMS-importação (por dentro)", money(m.icmsImp), {strong:true});
+  h += row("É creditável?", num(co? p.icmsImpCOCreditavel : p.icmsImpCreditavel)===1 ? "Sim — vira crédito" : "Não — vira custo");
+  h += sec("D","Serviço e despesas locais");
+  if (co) h += row("Serviço da trading (% × VA + fixo por contêiner)", money(c.co.servicoTrading),
+      {note:"Taxa fixa de " + money(num(p.tradingFixo)) + " × " + qty(c.nVol) + " contêiner(es). Receita da trading é o serviço — IN SRF 247/2002"});
+  if (co && R.novo && c.co.ibsCbsServico > 0)
+    h += row("CBS/IBS destacados pela trading sobre o serviço", money(c.co.ibsCbsServico), {note:"Por fora da taxa. Crédito do adquirente"});
   h += row("Despachante aduaneiro", money(m.despachante));
   h += row("Armazenagem / THC / capatazia", money(m.armazenagem));
   h += row("Outras despesas", money(m.outras));
-  h += row("Frete nacional porto \u2192 dep\u00f3sito", money(c.freteNacTotal));
-  h += row("Subtotal", money(m.despLocais), {strong:true});
-  h += sec("E","Custo total e custo l\u00edquido");
+  h += row("Frete nacional porto → depósito", money(c.freteNacTotal));
+  h += row("Subtotal", money(m.despLocais + (co ? c.co.ibsCbsServico : 0)), {strong:true});
+  h += sec("E","Custo total e custo líquido");
   h += row("Custo total desembolsado (caixa)", money(m.desembolsado), {strong:true});
-  h += row("(\u2212) Cr\u00e9dito IPI-importa\u00e7\u00e3o", money(-c.ipiImp), {sub:true});
-  h += row("(\u2212) Cr\u00e9dito PIS-Importa\u00e7\u00e3o", money(-c.pisImp), {sub:true});
-  h += row("(\u2212) Cr\u00e9dito COFINS-Importa\u00e7\u00e3o", money(-c.cofinsImp), {sub:true});
-  h += row("(\u2212) Cr\u00e9dito ICMS-importa\u00e7\u00e3o", money(-m.credIcms), {sub:true});
-  if (co) h += row("(\u2212) Cr\u00e9dito PIS/COFINS sobre o servi\u00e7o", money(-c.co.credServico), {sub:true});
-  h += row("Custo l\u00edquido da mercadoria (cont\u00e1bil)", money(m.custoLiq), {strong:true, tone:"key", note:"Base de forma\u00e7\u00e3o de pre\u00e7o"});
-  h += sec("F","Custo unit\u00e1rio");
+  if (R.ipi || c.ipiImp > 0) h += row("(−) Crédito IPI-importação", money(-c.ipiImp), {sub:true});
+  if (!R.novo){
+    h += row("(−) Crédito PIS-Importação", money(-c.pisImp), {sub:true});
+    h += row("(−) Crédito COFINS-Importação", money(-c.cofinsImp), {sub:true});
+  } else {
+    h += row("(−) Crédito CBS-importação", money(R.cred ? -c.cbsImp : 0), {sub:true});
+    h += row("(−) Crédito IBS-importação", money(R.cred ? -c.ibsImp : 0), {sub:true});
+  }
+  h += row("(−) Crédito ICMS-importação", money(-m.credIcms), {sub:true});
+  if (co) h += row(R.novo ? "(−) Crédito CBS/IBS sobre o serviço" : "(−) Crédito PIS/COFINS sobre o serviço", money(-c.co.credServico), {sub:true});
+  h += row("Custo líquido da mercadoria (contábil)", money(m.custoLiq), {strong:true, tone:"key", note:"Base de formação de preço"});
+  h += sec("F","Custo unitário");
   h += row("Custo desembolsado por "+un, money(m.custoDesembUnit,4));
-  h += row("Custo l\u00edquido por "+un, money(m.custoLiqUnit,4), {strong:true, tone:"key"});
-  h += row("Custo l\u00edquido por tonelada", money(m.custoLiqTon));
-  h += row("Custo l\u00edquido por cont\u00eainer", money(m.custoLiqVolume));
-  h += '<div class="warn"><b>Base do ICMS</b>A base usada aqui \u00e9 valor aduaneiro mais tributos federais. A LC 87/96, art. 13, V, manda incluir tamb\u00e9m as demais despesas aduaneiras. Confirme com a contabilidade se capatazia, THC e despachante entram na base no estado de desembara\u00e7o.</div>';
+  h += row("Custo líquido por "+un, money(m.custoLiqUnit,4), {strong:true, tone:"key"});
+  h += row("Custo líquido por tonelada", money(m.custoLiqTon));
+  h += row("Custo líquido por contêiner", money(m.custoLiqVolume));
+  h += '<div class="warn"><b>Base do ICMS</b>A base usada aqui é valor aduaneiro mais tributos federais. A LC 87/96, art. 13, V, manda incluir também as demais despesas aduaneiras. Confirme com a contabilidade se capatazia, THC e despachante entram na base no estado de desembaraço.'
+    + (R.novo ? ' No regime escolhido, IBS e CBS ficam fora da base do ICMS: confirme também esse ponto com a contabilidade.' : '') + '</div>';
+  return h;
+}
+
+/* Linhas de IBS/CBS por fora e apuracao, comuns a Venda e Conta e ordem. */
+function linhasPorFora(c, m){
+  var h = "";
+  if (c.ipiNF > 0 || c.regime.ipi) h += row("(+) IPI destacado na saída (por fora)", money(c.ipiNF));
+  if (c.regime.novo){
+    h += row("(+) CBS destacada (" + perc(c.regime.aliqCbs) + ", por fora)", money(m.cbsVenda),
+        {note:"Base = receita menos o ICMS destacado: " + money(m.baseIbsCbs)});
+    h += row("(+) IBS destacado (" + perc(c.regime.aliqIbs) + ", por fora)", money(m.ibsVenda));
+  }
+  return h;
+}
+function linhasApuracaoIbsCbs(c, m){
+  var h = "";
+  h += row("CBS débito na venda", money(m.cbsVenda));
+  h += row("IBS débito na venda", money(m.ibsVenda));
+  h += row("(−) Créditos de CBS/IBS (importação" + (m.credServico ? " e serviço da trading" : "") + ")", money(-m.credIbsCbs));
+  h += row("CBS/IBS líquido a recolher", money(m.ibsCbsRecolher), {strong:true});
+  h += row("Saldo credor de CBS/IBS", money(m.ibsCbsSaldoCredor),
+      {tone: m.ibsCbsSaldoCredor>0?"neg":"pos",
+       note: m.ibsCbsSaldoCredor>0 ? "Crédito maior que o débito. A LC 214/2025 prevê ressarcimento, mas há prazo: é caixa parado até lá"
+                                  : "A venda absorve todo o crédito da importação"});
   return h;
 }
 
 function viewVenda(c){
-  var d = c.direta, un = u(), p = S.p;
-  var h = head("Resultado da venda \u2014 importa\u00e7\u00e3o direta", ctx(c));
-  h += sec("A","Receita e valor cobrado do cliente");
-  h += row("Receita bruta de venda (s/ IPI)", money(c.receita));
-  h += row("(+) IPI destacado na sa\u00edda (por fora)", money(c.ipiNF));
-  h += row("Valor total a pagar pelo cliente", money(c.totalCliente), {strong:true, tone:"key"});
-  h += row("Valor por "+un+" com IPI", money(c.qtd? c.totalCliente/c.qtd : 0, 4));
+  var d = c.direta, un = u(), p = S.p, R = c.regime;
+  var h = head("Resultado da venda — importação direta", ctx(c));
+  h += sec("A","Receita e valor cobrado do cliente", R.novo ? "O preço de venda é sem os tributos por fora. CBS e IBS são somados na nota, como o IPI." : null);
+  h += row("Receita bruta de venda (preço × quantidade)", money(c.receita));
+  h += linhasPorFora(c, d);
+  h += row("Valor total a pagar pelo cliente", money(d.totalCliente), {strong:true, tone:"key"});
+  h += row("Valor por "+un+" "+rotPorFora(c), money(c.qtd? d.totalCliente/c.qtd : 0, 4));
   h += sec("B","Impostos que reduzem o resultado");
-  h += row("ICMS sobre a venda", money(d.icms));
-  h += row("Base de PIS/COFINS", money(d.basePC), {sub:true, note: c.tema69? "Receita menos o ICMS destacado \u2014 STF Tema 69" : "Receita cheia \u2014 sem a exclus\u00e3o do Tema 69"});
-  h += row("PIS sobre a venda", money(d.pis));
-  h += row("COFINS sobre a venda", money(d.cofins));
+  h += row("ICMS sobre a venda" + (R.fatorIcms < 1 ? " (" + perc(d.aliqIcmsVenda) + ", transição)" : ""), money(d.icms));
+  if (!R.novo){
+    h += row("Base de PIS/COFINS", money(d.basePC), {sub:true, note: c.tema69? "Receita menos o ICMS destacado — STF Tema 69" : "Receita cheia — sem a exclusão do Tema 69"});
+    h += row("PIS sobre a venda", money(d.pis));
+    h += row("COFINS sobre a venda", money(d.cofins));
+  } else {
+    h += row("PIS/COFINS", money(0), {sub:true, note:"Extintos. CBS e IBS são cobrados por fora e não reduzem o resultado — ver a apuração no bloco H"});
+  }
   h += row("Total de impostos sobre a venda", money(d.impostos), {strong:true});
   h += sec("C","Custos e despesas");
-  h += row("(\u2212) Custo l\u00edquido da mercadoria vendida", money(d.custoLiq));
-  h += row("(\u2212) Comiss\u00e3o sobre venda", money(c.comissao));
-  h += row("(\u2212) Frete de venda", money(c.freteVendaTotal));
+  h += row("(−) Custo líquido da mercadoria vendida", money(d.custoLiq));
+  h += row("(−) Comissão sobre venda", money(c.comissao));
+  h += row("(−) Frete de venda", money(c.freteVendaTotal));
   h += sec("D","Resultado");
   h += row("Lucro operacional antes do IR (LAIR)", money(d.lair), {strong:true, tone: d.lair>=0?"pos":"neg"});
-  h += row("(\u2212) Despesas dedut\u00edveis da empresa", money(num(p.despDedutiveis)), {sub:true});
-  h += row("Base tribut\u00e1vel IRPJ/CSLL", money(d.base), {sub:true});
-  h += row("(\u2212) IRPJ + CSLL", money(d.ir), {sub:true});
-  h += row("Lucro l\u00edquido da opera\u00e7\u00e3o", money(d.liquido), {strong:true, tone: d.liquido>=0?"pos":"neg"});
-  h += sec("E","Custo unit\u00e1rio de venda (R$/"+un+") ao pre\u00e7o indicado");
-  h += row("Custo de nacionaliza\u00e7\u00e3o l\u00edquido", money(d.custoLiqUnit,4));
+  h += row("(−) Despesas dedutíveis da empresa", money(num(p.despDedutiveis)), {sub:true});
+  h += row("Base tributável IRPJ/CSLL", money(d.base), {sub:true});
+  h += row("(−) IRPJ + CSLL", money(d.ir), {sub:true});
+  h += row("Lucro líquido da operação", money(d.liquido), {strong:true, tone: d.liquido>=0?"pos":"neg"});
+  h += sec("E","Custo unitário de venda (R$/"+un+") ao preço indicado");
+  h += row("Custo de nacionalização líquido", money(d.custoLiqUnit,4));
   h += row("(+) ICMS da venda", money(c.qtd? d.icms/c.qtd : 0, 4), {sub:true});
-  h += row("(+) PIS da venda", money(c.qtd? d.pis/c.qtd : 0, 4), {sub:true});
-  h += row("(+) COFINS da venda", money(c.qtd? d.cofins/c.qtd : 0, 4), {sub:true});
-  h += row("(+) Comiss\u00e3o", money(c.qtd? c.comissao/c.qtd : 0, 4), {sub:true});
+  if (!R.novo){
+    h += row("(+) PIS da venda", money(c.qtd? d.pis/c.qtd : 0, 4), {sub:true});
+    h += row("(+) COFINS da venda", money(c.qtd? d.cofins/c.qtd : 0, 4), {sub:true});
+  }
+  h += row("(+) Comissão", money(c.qtd? c.comissao/c.qtd : 0, 4), {sub:true});
   h += row("(+) Frete de venda", money(num(p.freteVenda),4), {sub:true});
-  h += row("Custo unit\u00e1rio de venda", money(d.custoUnitVenda,4), {strong:true});
-  h += row("Pre\u00e7o de venda indicado", money(c.preco,4));
+  h += row("Custo unitário de venda", money(d.custoUnitVenda,4), {strong:true});
+  h += row("Preço de venda indicado", money(c.preco,4));
   h += row("Lucro por unidade antes do IR", money(c.preco - d.custoUnitVenda, 4), {tone: (c.preco-d.custoUnitVenda)>=0?"pos":"neg"});
-  h += sec("F","Apura\u00e7\u00e3o do IPI \u2014 memorando fiscal","O IPI \u00e9 cobrado por fora e \u00e9 neutro: n\u00e3o \u00e9 receita, custo nem despesa.");
-  h += row("IPI d\u00e9bito na sa\u00edda", money(c.ipiNF));
-  h += row("(\u2212) IPI cr\u00e9dito da importa\u00e7\u00e3o", money(-c.ipiImp));
-  h += row("IPI l\u00edquido a recolher", money(Math.max(0, c.ipiLiquido)), {strong:true});
-  h += row("Saldo credor de IPI acumulado", money(c.ipiSaldoCredor),
-      {tone: c.ipiSaldoCredor>0?"neg":"pos", note: c.ipiSaldoCredor>0? "O cr\u00e9dito de IPI da importa\u00e7\u00e3o supera o d\u00e9bito da sa\u00edda. Caixa parado." : "A sa\u00edda absorve todo o cr\u00e9dito de entrada."});
+  if (R.ipi || c.ipiImp > 0 || c.ipiNF > 0){
+    h += sec("F","Apuração do IPI — memorando fiscal","O IPI é cobrado por fora e é neutro: não é receita, custo nem despesa.");
+    h += row("IPI débito na saída", money(c.ipiNF));
+    h += row("(−) IPI crédito da importação", money(-c.ipiImp));
+    h += row("IPI líquido a recolher", money(Math.max(0, c.ipiLiquido)), {strong:true});
+    h += row("Saldo credor de IPI acumulado", money(c.ipiSaldoCredor),
+        {tone: c.ipiSaldoCredor>0?"neg":"pos", note: c.ipiSaldoCredor>0? "O crédito de IPI da importação supera o débito da saída. Caixa parado." : "A saída absorve todo o crédito de entrada."});
+  }
   h += sec("G","Indicadores");
   h += row("Margem operacional sobre a receita", perc(d.margemOp));
-  h += row("Margem l\u00edquida sobre a receita", perc(d.margemLiq), {strong:true, tone:"key"});
-  h += row("Lucro l\u00edquido por "+un, money(d.lucroUnit,4));
-  h += row("Lucro l\u00edquido por cont\u00eainer", money(d.lucroVolume));
-  h += row("Markup sobre o custo l\u00edquido", brl(d.markup,4)+"\u00d7");
-  h += row("Ponto de equil\u00edbrio \u2014 pre\u00e7o m\u00ednimo por "+un, money(d.be,4), {strong:true, note:"Piso absoluto. Abaixo disto a opera\u00e7\u00e3o destr\u00f3i valor"});
-  h += row("Pre\u00e7o m\u00ednimo cobrindo os fixos", money(d.beFixos,4));
+  h += row("Margem líquida sobre a receita", perc(d.margemLiq), {strong:true, tone:"key"});
+  h += row("Lucro líquido por "+un, money(d.lucroUnit,4));
+  h += row("Lucro líquido por contêiner", money(d.lucroVolume));
+  h += row("Markup sobre o custo líquido", brl(d.markup,4)+"×");
+  h += row("Ponto de equilíbrio — preço mínimo por "+un, money(d.be,4), {strong:true, note:"Piso absoluto, sem os tributos por fora. Abaixo disto a operação destrói valor"});
+  h += row("Preço mínimo cobrindo os fixos", money(d.beFixos,4));
   h += row("Saldo credor de ICMS acumulado", money(d.saldoCredorIcms), {tone: d.saldoCredorIcms>0?"neg":""});
+  if (R.novo){
+    h += sec("H","Apuração de CBS e IBS — memorando fiscal","Não entra no resultado: o cliente paga o débito, a empresa abate o crédito da importação e recolhe a diferença.");
+    h += linhasApuracaoIbsCbs(c, d);
+  }
   return h;
 }
 
 function viewContaOrdem(c){
-  var o = c.co, d = c.direta, un = u(), p = S.p;
-  var h = head("Importa\u00e7\u00e3o por conta e ordem", ctx(c));
-  h += sec(null, null, "A empresa \u00e9 o adquirente e dona da mercadoria; a trading \u00e9 importadora de direito e mera prestadora de servi\u00e7o. Mesma carga e mesmo pre\u00e7o da aba Venda. Base legal: IN RFB 1.861/2018; Lei 10.865/2004 art. 18; RIPI art. 9\u00ba, IX; STF Tema 520.");
+  var o = c.co, d = c.direta, un = u(), p = S.p, R = c.regime;
+  var h = head("Importação por conta e ordem", ctx(c));
+  h += sec(null, null, "A empresa é o adquirente e dona da mercadoria; a trading é importadora de direito e mera prestadora de serviço. Mesma carga e mesmo preço da aba Venda. Base legal: IN RFB 1.861/2018; Lei 10.865/2004 art. 18; RIPI art. 9º, IX; STF Tema 520."
+    + (R.novo ? " Na LC 214/2025 o adquirente é contribuinte do IBS/CBS na importação e fica com os créditos; a trading responde solidariamente." : ""));
   h += sec("A","Custo");
   h += row("Valor aduaneiro (CIF)", money(c.va));
   h += row("Tributos federais + taxas", money(c.subFed));
-  h += row("ICMS-importa\u00e7\u00e3o \u2014 estado do adquirente ("+esc(p.ufAdquirente)+")", money(o.icmsImp), {note:"Benef\u00edcio de RO n\u00e3o se aproveita aqui se a empresa n\u00e3o estiver em RO"});
-  h += row("Servi\u00e7o da trading", money(o.servicoTrading));
+  if (R.novo) h += row("CBS + IBS na importação", money(c.ibsCbsImp));
+  h += row("ICMS-importação — estado do adquirente ("+esc(p.ufAdquirente)+")", money(o.icmsImp), {note:"Benefício de RO não se aproveita aqui se a empresa não estiver em RO"});
+  h += row("Serviço da trading", money(o.servicoTrading));
+  if (R.novo && o.ibsCbsServico > 0) h += row("CBS/IBS sobre o serviço da trading", money(o.ibsCbsServico));
   h += row("Despesas locais", money(o.despLocais - o.servicoTrading));
   h += row("Custo total desembolsado", money(o.desembolsado), {strong:true});
-  h += row("(\u2212) Cr\u00e9ditos IPI, PIS, COFINS, ICMS e servi\u00e7o", money(-(c.ipiImp + c.pisImp + c.cofinsImp + o.credIcms + o.credServico)), {sub:true});
-  h += row("Custo l\u00edquido da mercadoria", money(o.custoLiq), {strong:true, tone:"key"});
-  h += row("Custo l\u00edquido por "+un, money(o.custoLiqUnit,4), {strong:true});
+  h += row(R.novo ? "(−) Créditos de CBS, IBS, ICMS e serviço" + (c.ipiImp>0?" e IPI":"")
+                  : "(−) Créditos IPI, PIS, COFINS, ICMS e serviço", money(-credTotal(c, o)), {sub:true});
+  h += row("Custo líquido da mercadoria", money(o.custoLiq), {strong:true, tone:"key"});
+  h += row("Custo líquido por "+un, money(o.custoLiqUnit,4), {strong:true});
   h += sec("B","Resultado da venda");
-  h += row("Receita bruta (s/ IPI)", money(c.receita));
-  h += row("Valor total a pagar pelo cliente", money(c.totalCliente), {strong:true, tone:"key"});
+  h += row("Receita bruta (preço × quantidade)", money(c.receita));
+  h += linhasPorFora(c, o);
+  h += row("Valor total a pagar pelo cliente", money(o.totalCliente), {strong:true, tone:"key"});
   h += row("ICMS sobre a venda", money(o.icms));
-  h += row("PIS sobre a venda", money(o.pis));
-  h += row("COFINS sobre a venda", money(o.cofins));
-  h += row("(\u2212) Custo l\u00edquido da mercadoria vendida", money(o.custoLiq));
-  h += row("(\u2212) Comiss\u00e3o e frete de venda", money(c.comissao + c.freteVendaTotal));
-  h += row("LAIR \u2014 lucro antes do IR", money(o.lair), {strong:true, tone:o.lair>=0?"pos":"neg"});
-  h += row("(\u2212) IRPJ + CSLL", money(o.ir), {sub:true});
-  h += row("Lucro l\u00edquido da opera\u00e7\u00e3o", money(o.liquido), {strong:true, tone:o.liquido>=0?"pos":"neg"});
-  h += sec("C","Apura\u00e7\u00e3o de ICMS \u2014 memorando","N\u00e3o entra no resultado, mas define o caixa.");
-  h += row("ICMS cr\u00e9dito da importa\u00e7\u00e3o", money(o.credIcms));
-  h += row("ICMS d\u00e9bito na venda", money(o.icms));
-  h += row("ICMS l\u00edquido a recolher", money(o.icms - o.credIcms));
-  h += row("Saldo credor acumulado (caixa parado)", money(o.saldoCredorIcms), {strong:true, tone:o.saldoCredorIcms>0?"neg":"pos", note:"Cr\u00e9dito que a venda n\u00e3o absorve. N\u00e3o \u00e9 perda cont\u00e1bil, mas \u00e9 caixa preso sem prazo de realiza\u00e7\u00e3o"});
-  h += sec("D","Compara\u00e7\u00e3o com a importa\u00e7\u00e3o direta");
-  h += row("\u0394 custo l\u00edquido por "+un, money(o.custoLiqUnit - d.custoLiqUnit, 4), {tone:(o.custoLiqUnit-d.custoLiqUnit)<=0?"pos":"neg", note:"Positivo = conta e ordem \u00e9 mais cara"});
-  h += row("\u0394 LAIR", money(o.lair - d.lair), {tone:(o.lair-d.lair)>=0?"pos":"neg"});
-  h += row("\u0394 lucro l\u00edquido", money(o.liquido - d.liquido), {tone:(o.liquido-d.liquido)>=0?"pos":"neg"});
-  h += row("\u0394 lucro l\u00edquido menos saldo credor (impacto de caixa)", money(o.liquido - d.liquido - o.saldoCredorIcms), {strong:true, tone:(o.liquido-d.liquido-o.saldoCredorIcms)>=0?"pos":"neg"});
+  if (!R.novo){
+    h += row("PIS sobre a venda", money(o.pis));
+    h += row("COFINS sobre a venda", money(o.cofins));
+  }
+  h += row("(−) Custo líquido da mercadoria vendida", money(o.custoLiq));
+  h += row("(−) Comissão e frete de venda", money(c.comissao + c.freteVendaTotal));
+  h += row("LAIR — lucro antes do IR", money(o.lair), {strong:true, tone:o.lair>=0?"pos":"neg"});
+  h += row("(−) IRPJ + CSLL", money(o.ir), {sub:true});
+  h += row("Lucro líquido da operação", money(o.liquido), {strong:true, tone:o.liquido>=0?"pos":"neg"});
+  h += sec("C","Apuração de ICMS — memorando","Não entra no resultado, mas define o caixa.");
+  h += row("ICMS crédito da importação", money(o.credIcms));
+  h += row("ICMS débito na venda", money(o.icms));
+  h += row("ICMS líquido a recolher", money(o.icms - o.credIcms));
+  h += row("Saldo credor acumulado (caixa parado)", money(o.saldoCredorIcms), {strong:true, tone:o.saldoCredorIcms>0?"neg":"pos", note:"Crédito que a venda não absorve. Não é perda contábil, mas é caixa preso sem prazo de realização"});
+  if (R.novo){
+    h += sec("C2","Apuração de CBS e IBS — memorando");
+    h += linhasApuracaoIbsCbs(c, o);
+  }
+  h += sec("D","Comparação com a importação direta");
+  h += row("Δ custo líquido por "+un, money(o.custoLiqUnit - d.custoLiqUnit, 4), {tone:(o.custoLiqUnit-d.custoLiqUnit)<=0?"pos":"neg", note:"Positivo = conta e ordem é mais cara"});
+  h += row("Δ LAIR", money(o.lair - d.lair), {tone:(o.lair-d.lair)>=0?"pos":"neg"});
+  h += row("Δ lucro líquido", money(o.liquido - d.liquido), {tone:(o.liquido-d.liquido)>=0?"pos":"neg"});
+  h += row("Δ lucro líquido menos saldo credor (impacto de caixa)", money(o.liquido - d.liquido - o.saldoCredorIcms), {strong:true, tone:(o.liquido-d.liquido-o.saldoCredorIcms)>=0?"pos":"neg"});
   return h;
 }
 
 function viewPrecoAlvo(c){
   var un = u(), p = S.p, m = M(c);
-  var aliq = pc(S.modo==="co" ? p.icmsVendaCO : p.icmsVenda);
+  var aliq = m.aliqIcmsVenda;   // ja com a reducao da transicao
   var alvo = num(p.margemAlvo)/100;
   var sug = c.precoPara(alvo, aliq, m.custoLiq);
   var margens = [0.05,0.10,0.15,0.20,0.25,0.30,0.35];
@@ -713,7 +975,8 @@ function viewPrecoAlvo(c){
   h += '<div class="hero"><div class="hero-main">'
     + '<span class="hero-lb">Pre\u00e7o sugerido para margem operacional de '+perc(alvo,1)+'</span>'
     + '<strong class="hero-v">'+money(sug,4)+'</strong>'
-    + '<span class="hero-sub">por '+esc(un)+', sem IPI \u00b7 com IPI: '+money(sug*(1+pc(p.ipiSaida)),4)+'</span></div>'
+    + '<span class="hero-sub">por '+esc(un)+', sem tributos por fora'
+    + (m.fatorPorFora > 0 ? ' \u00b7 ' + rotPorFora(c) + ': ' + money(sug*(1+m.fatorPorFora),4) : '') + '</span></div>'
     + '<div class="hero-side">'
     + '<div><span>Ponto de equil\u00edbrio</span><strong>'+money(m.be,4)+'</strong></div>'
     + '<div><span>Piso cobrindo os fixos</span><strong>'+money(m.beFixos,4)+'</strong></div>'
@@ -742,8 +1005,9 @@ function viewPrecoAlvo(c){
 
 /* ---------------------- DEMONSTRATIVO ---------------------- */
 function docHTML(c){
-  var p = S.p, pr = S.prop, un = u(), m = M(c);
+  var p = S.p, pr = S.prop, un = u(), m = M(c), R = c.regime;
   var precoComIpi = c.qtd ? c.totalCliente / c.qtd : 0;
+  var rotPF = rotPorFora(c);
 
   // taxa da trading: aparece nas duas vers\u00f5es, aberta em total e por unidade
   var servTrading = (S.modo === "co") ? c.servicoTradingTotal : 0;
@@ -766,7 +1030,8 @@ function docHTML(c){
     if (partes.length) detalheTrading = ' <span style="font-weight:400;color:#5a6a7a">(' + partes.join(" + ") + ')</span>';
   }
   var inclui = ["Frete internacional e seguro at\u00e9 o porto de destino",
-    "Imposto de Importa\u00e7\u00e3o, PIS/COFINS-Importa\u00e7\u00e3o, AFRMM e taxa Siscomex",
+    R.novo ? "Imposto de Importa\u00e7\u00e3o, CBS e IBS na importa\u00e7\u00e3o, AFRMM e taxa Siscomex"
+           : "Imposto de Importa\u00e7\u00e3o, PIS/COFINS-Importa\u00e7\u00e3o, AFRMM e taxa Siscomex",
     "Desembara\u00e7o aduaneiro, despachante, armazenagem, THC e capatazia",
     "ICMS destacado na nota fiscal de venda"];
   if (num(p.freteNacional) > 0) inclui.push("Frete rodovi\u00e1rio do porto at\u00e9 o dep\u00f3sito");
@@ -794,13 +1059,15 @@ function docHTML(c){
     + '<div><span>Modalidade</span><b>' + (S.modo === "co" ? "Conta e ordem" : "Importa\u00e7\u00e3o direta") + '</b></div>'
     + '</div>';
   h += '<table class="doc-t"><tbody>'
-    + '<tr><td>Pre\u00e7o unit\u00e1rio sem IPI</td><td class="num">' + money(c.preco,4) + ' / ' + esc(un) + '</td></tr>'
+    + '<tr><td>Pre\u00e7o unit\u00e1rio ' + rotSem(c) + '</td><td class="num">' + money(c.preco,4) + ' / ' + esc(un) + '</td></tr>'
     + '<tr><td>Quantidade</td><td class="num">' + qty(c.qtd) + ' ' + esc(un) + '</td></tr>'
     + '<tr><td>Valor da mercadoria</td><td class="num">' + money(c.receita) + '</td></tr>'
     + (temTrading && !tradingDoCliente
         ? '<tr><td>Taxa de servi\u00e7o da trading' + detalheTrading + '</td><td class="num">' + money(servTrading) + '</td></tr>'
         : '')
-    + '<tr><td>IPI destacado (' + brl(num(p.ipiSaida),2) + '%)</td><td class="num">' + money(c.ipiNF) + '</td></tr>'
+    + ((R.ipi || c.ipiNF > 0) ? '<tr><td>IPI destacado (' + brl(num(p.ipiSaida),2) + '%)</td><td class="num">' + money(c.ipiNF) + '</td></tr>' : '')
+    + (R.novo ? '<tr><td>CBS destacada (' + perc(R.aliqCbs) + ')</td><td class="num">' + money(m.cbsVenda) + '</td></tr>'
+              + '<tr><td>IBS destacado (' + perc(R.aliqIbs) + ')</td><td class="num">' + money(m.ibsVenda) + '</td></tr>' : '')
     + '<tr class="tot"><td>' + (temTrading && !tradingDoCliente ? "Valor total da opera\u00e7\u00e3o" : "Valor total da nota fiscal")
       + '</td><td class="num">' + money(totalOperacao) + '</td></tr>'
     + '</tbody></table>';
@@ -808,7 +1075,7 @@ function docHTML(c){
   // composi\u00e7\u00e3o do custo unit\u00e1rio, somada linha a linha
   h += '<table class="doc-t doc-unit"><tbody>'
     + '<tr class="sec"><td colspan="2">Custo unit\u00e1rio final por ' + esc(un) + '</td></tr>'
-    + '<tr><td>Pre\u00e7o unit\u00e1rio com IPI</td><td class="num">' + money(precoComIpi, 4) + '</td></tr>'
+    + '<tr><td>Pre\u00e7o unit\u00e1rio ' + rotPF + '</td><td class="num">' + money(precoComIpi, 4) + '</td></tr>'
     + (temTrading
         ? '<tr><td>(+) Taxa da trading, diluída em ' + qty(c.qtd) + ' ' + esc(un) + '</td><td class="num">'
           + money(servTradingUn, 4) + '</td></tr>'
@@ -855,7 +1122,9 @@ function docHTML(c){
     + '<section><h4>Condi\u00e7\u00f5es</h4>'
     + '<p><b>Prazo de entrega</b><br>' + esc(pr.prazo) + '</p>'
     + '<p><b>Pagamento</b><br>' + esc(pr.pagamento) + '</p>'
-    + '<p><b>ICMS na venda</b><br>' + brl(num(S.modo==="co"? p.icmsVendaCO : p.icmsVenda),2) + '% destacado na nota fiscal</p>'
+    + '<p><b>ICMS na venda</b><br>' + brl(m.aliqIcmsVenda*100,2) + '% destacado na nota fiscal</p>'
+    + (R.novo ? '<p><b>CBS e IBS</b><br>Destacados por fora na nota fiscal (CBS ' + perc(R.aliqCbs) + ' \u00b7 IBS ' + perc(R.aliqIbs)
+                + '), com direito a cr\u00e9dito para o comprador contribuinte</p>' : '')
     + (pr.contato? '<p><b>Contato</b><br>'+esc(pr.contato)+'</p>' : '')
     + '</section></div>';
   if (!S.versaoCliente){
@@ -871,7 +1140,7 @@ function docHTML(c){
     function sec_(rot){
       return '<tr class="sec"><td colspan="3">' + esc(rot) + '</td></tr>';
     }
-    var credTotal = c.ipiImp + c.pisImp + c.cofinsImp + m.credIcms + (m.credServico || 0);
+    var credTot = credTotal(c, m);
 
     h += '<div class="doc-int"><h4>Resultado da opera\u00e7\u00e3o \u2014 uso interno</h4>';
     h += '<table class="doc-t doc-det"><thead><tr><th>Composi\u00e7\u00e3o</th>'
@@ -894,15 +1163,21 @@ function docHTML(c){
     h += sec_("B. Tributos de importa\u00e7\u00e3o e taxas");
     h += ln("Imposto de Importa\u00e7\u00e3o" + (c.prefer > 0 ? " (prefer\u00eancia de " + perc(c.prefer,0) + ")" : ""),
             c.ii, c.ii / q, {sub:true});
-    h += ln("IPI importa\u00e7\u00e3o", c.ipiImp, c.ipiImp / q, {sub:true});
-    h += ln("PIS-Importa\u00e7\u00e3o", c.pisImp, c.pisImp / q, {sub:true});
-    h += ln("COFINS-Importa\u00e7\u00e3o", c.cofinsImp, c.cofinsImp / q, {sub:true});
-    h += ln("Adicional COFINS-Importa\u00e7\u00e3o", c.adicCofins, c.adicCofins / q, {sub:true});
+    if (R.novo) h += ln("Imposto Seletivo", c.isImp, c.isImp / q, {sub:true});
+    if (R.ipi || c.ipiImp > 0) h += ln("IPI importa\u00e7\u00e3o", c.ipiImp, c.ipiImp / q, {sub:true});
+    if (!R.novo){
+      h += ln("PIS-Importa\u00e7\u00e3o", c.pisImp, c.pisImp / q, {sub:true});
+      h += ln("COFINS-Importa\u00e7\u00e3o", c.cofinsImp, c.cofinsImp / q, {sub:true});
+      h += ln("Adicional COFINS-Importa\u00e7\u00e3o", c.adicCofins, c.adicCofins / q, {sub:true});
+    } else {
+      h += ln("CBS na importa\u00e7\u00e3o", c.cbsImp, c.cbsImp / q, {sub:true});
+      h += ln("IBS na importa\u00e7\u00e3o", c.ibsImp, c.ibsImp / q, {sub:true});
+    }
     h += ln("AFRMM", c.afrmm, c.afrmm / q, {sub:true});
     h += ln("Taxa Siscomex/DUIMP", c.siscomex, c.siscomex / q, {sub:true});
     h += ln("Direito antidumping", c.antidumping, c.antidumping / q, {sub:true});
     h += ln("ICMS-importa\u00e7\u00e3o", m.icmsImp, m.icmsImp / q, {sub:true});
-    h += ln("Subtotal de tributos", c.subFed + m.icmsImp, (c.subFed + m.icmsImp) / q, {tot:true});
+    h += ln("Subtotal de tributos", c.subFed + m.icmsImp + c.ibsCbsImp, (c.subFed + m.icmsImp + c.ibsCbsImp) / q, {tot:true});
 
     h += sec_("C. Despesas locais");
     if (temTrading && !tradingDoCliente){
@@ -917,12 +1192,16 @@ function docHTML(c){
     h += ln("Subtotal de despesas", m.despLocais, m.despLocais / q, {tot:true});
 
     h += sec_("D. Cr\u00e9ditos tribut\u00e1rios recuper\u00e1veis");
-    h += ln("Cr\u00e9dito de IPI-importa\u00e7\u00e3o", -c.ipiImp, -c.ipiImp / q, {sub:true});
-    h += ln("Cr\u00e9dito de PIS-Importa\u00e7\u00e3o", -c.pisImp, -c.pisImp / q, {sub:true});
-    h += ln("Cr\u00e9dito de COFINS-Importa\u00e7\u00e3o", -c.cofinsImp, -c.cofinsImp / q, {sub:true});
+    if (R.ipi || c.ipiImp > 0) h += ln("Cr\u00e9dito de IPI-importa\u00e7\u00e3o", -c.ipiImp, -c.ipiImp / q, {sub:true});
+    if (!R.novo){
+      h += ln("Cr\u00e9dito de PIS-Importa\u00e7\u00e3o", -c.pisImp, -c.pisImp / q, {sub:true});
+      h += ln("Cr\u00e9dito de COFINS-Importa\u00e7\u00e3o", -c.cofinsImp, -c.cofinsImp / q, {sub:true});
+    } else {
+      h += ln("Cr\u00e9dito de CBS/IBS na importa\u00e7\u00e3o", -c.credIbsCbsImp, -c.credIbsCbsImp / q, {sub:true});
+    }
     h += ln("Cr\u00e9dito de ICMS-importa\u00e7\u00e3o", -m.credIcms, -m.credIcms / q, {sub:true});
-    if (m.credServico) h += ln("Cr\u00e9dito de PIS/COFINS sobre o servi\u00e7o", -m.credServico, -m.credServico / q, {sub:true});
-    h += ln("Total de cr\u00e9ditos", -credTotal, -credTotal / q, {tot:true});
+    if (m.credServico) h += ln(R.novo ? "Cr\u00e9dito de CBS/IBS sobre o servi\u00e7o" : "Cr\u00e9dito de PIS/COFINS sobre o servi\u00e7o", -m.credServico, -m.credServico / q, {sub:true});
+    h += ln("Total de cr\u00e9ditos", -credTot, -credTot / q, {tot:true});
 
     h += sec_("E. Custo");
     h += ln("Custo total desembolsado (caixa)", m.desembolsado, m.desembolsado / q, {sub:true});
@@ -931,10 +1210,12 @@ function docHTML(c){
     h += ln("Custo l\u00edquido por cont\u00eainer", m.custoLiqVolume, null, {sub:true});
 
     h += sec_("F. Venda");
-    h += ln("Receita bruta (sem IPI)", c.receita, c.preco, {sub:true});
+    h += ln("Receita bruta (" + rotSem(c) + ")", c.receita, c.preco, {sub:true});
     h += ln("ICMS sobre a venda", -m.icms, -m.icms / q, {sub:true});
-    h += ln("PIS sobre a venda", -m.pis, -m.pis / q, {sub:true});
-    h += ln("COFINS sobre a venda", -m.cofins, -m.cofins / q, {sub:true});
+    if (!R.novo){
+      h += ln("PIS sobre a venda", -m.pis, -m.pis / q, {sub:true});
+      h += ln("COFINS sobre a venda", -m.cofins, -m.cofins / q, {sub:true});
+    }
     h += ln("Comiss\u00e3o sobre venda", -c.comissao, -c.comissao / q, {sub:true});
     h += ln("Frete de venda", -c.freteVendaTotal, -c.freteVendaTotal / q, {sub:true});
     h += ln("Custo l\u00edquido da mercadoria vendida", -m.custoLiq, -m.custoLiqUnit, {sub:true});
@@ -947,9 +1228,9 @@ function docHTML(c){
 
     if (temTrading && !tradingDoCliente){
       h += sec_("H. Valor total da opera\u00e7\u00e3o");
-      h += ln("Valor da nota fiscal, com IPI", c.totalCliente, precoComIpi, {sub:true});
+      h += ln("Valor da nota fiscal, " + rotPF, c.totalCliente, precoComIpi, {sub:true});
       h += ln("Taxa da trading, paga pela empresa", servTrading, servTradingUn, {sub:true});
-      h += ln("Total com IPI e taxa da trading", totalOperacao, custoUnitTotal, {tot:true});
+      h += ln("Total " + rotPF + " e taxa da trading", totalOperacao, custoUnitTotal, {tot:true});
     }
     if (temPorFora){
       h += sec_((temTrading && !tradingDoCliente ? "I" : "H")
@@ -967,7 +1248,7 @@ function docHTML(c){
     var letra = (temTrading && !tradingDoCliente) ? (temPorFora ? "J" : "I") : (temPorFora ? "I" : "H");
     h += '<table class="doc-t doc-det" style="margin-top:14px"><tbody>';
     h += sec_(letra + ". Custo unit\u00e1rio final para o cliente");
-    h += ln("Pre\u00e7o unit\u00e1rio com IPI", null, precoComIpi, {sub:true});
+    h += ln("Pre\u00e7o unit\u00e1rio " + rotPF, null, precoComIpi, {sub:true});
     if (temTrading) h += ln("(+) Taxa da trading dilu\u00edda em " + qty(c.qtd) + " " + un_, servTrading, servTradingUn, {sub:true});
     if (temFreteCli) h += ln("(+) Frete dilu\u00eddo em " + qty(c.qtd) + " " + un_, c.freteClienteTotal, c.freteClienteUnit, {sub:true});
     h += ln("Desembolso total do cliente e custo unit\u00e1rio final",
@@ -983,6 +1264,8 @@ function docHTML(c){
       + '<td>Pre\u00e7o m\u00ednimo cobrindo os fixos</td><td class="num">' + money(m.beFixos,4) + '</td></tr>'
       + '<tr><td>Saldo credor de ICMS</td><td class="num">' + money(m.saldoCredorIcms) + '</td>'
       + '<td>Saldo credor de IPI</td><td class="num">' + money(c.ipiSaldoCredor) + '</td></tr>'
+      + (R.novo ? '<tr><td>CBS/IBS l\u00edquido a recolher</td><td class="num">' + money(m.ibsCbsRecolher) + '</td>'
+                + '<td>Saldo credor de CBS/IBS</td><td class="num">' + money(m.ibsCbsSaldoCredor) + '</td></tr>' : '')
       + '</tbody></table>';
 
     h += '<p class="foot">Comparativo: lucro l\u00edquido em importa\u00e7\u00e3o direta ' + money(c.direta.liquido)
@@ -991,7 +1274,7 @@ function docHTML(c){
   }
 
   if (pr.obs) h += '<p class="doc-obs">' + esc(pr.obs) + '</p>';
-  h += '<footer class="doc-f"><p style="float:right;font-size:9px;color:#9aa4ae">v' + VERSAO + '</p><p>Pre\u00e7os calculados com a taxa de c\u00e2mbio PTAX de R$ ' + brl(c.ptax, 4) + ' por US$ 1,00. Proposta sujeita \u00e0 confirma\u00e7\u00e3o de disponibilidade e \u00e0 varia\u00e7\u00e3o cambial at\u00e9 a data do fechamento. Tributos calculados com a legisla\u00e7\u00e3o vigente na data desta proposta; altera\u00e7\u00f5es de al\u00edquota, c\u00e2mbio ou frete internacional podem exigir revis\u00e3o de pre\u00e7o.</p>'
+  h += '<footer class="doc-f"><p style="float:right;font-size:9px;color:#9aa4ae">v' + VERSAO + '</p><p>Pre\u00e7os calculados com a taxa de c\u00e2mbio PTAX de R$ ' + brl(c.ptax, 4) + ' por US$ 1,00. Proposta sujeita \u00e0 confirma\u00e7\u00e3o de disponibilidade e \u00e0 varia\u00e7\u00e3o cambial at\u00e9 a data do fechamento. Tributos calculados pelo regime de ' + esc(nomeRegime(R)) + ', conforme a data prevista de desembara\u00e7o e venda; altera\u00e7\u00f5es de al\u00edquota, c\u00e2mbio ou frete internacional podem exigir revis\u00e3o de pre\u00e7o.</p>'
     + '<div class="doc-sign"><span class="line"></span><b>Assinatura e carimbo</b></div></footer></article>';
   return h;
 }
@@ -1003,9 +1286,9 @@ function viewDemonstrativo(c){
   h += '<div class="grid">'
     + pfld("cliente","Cliente",true) + pfld("cnpj","CNPJ")
     + pfld("numero","Proposta n\u00ba", false,
-           jaEmitida(S.prop.numero) ? "J\u00e1 emitida \u2014 use Nova proposta para o pr\u00f3ximo n\u00famero"
-                                    : "Pr\u00f3ximo da sequ\u00eancia, ainda n\u00e3o emitido")
-    + pfld("data","Data", false, "Preenchida com a data de hoje")
+           jaEmitida(S.prop.numero) ? "J\u00e1 emitida. Mudar qualquer dado gera o pr\u00f3ximo n\u00famero"
+                                    : "Pr\u00f3ximo livre de " + anoNumeracao() + ". S\u00f3 \u00e9 gravado ao gerar o PDF")
+    + pfld("data","Data", false, "Novas propostas usam a data de hoje")
     + pfld("validade","Validade da proposta") + pfld("porto","Porto de destino")
     + pfld("emitente","Raz\u00e3o social do emitente",true)
     + pfld("emitenteCnpj","CNPJ do emitente") + pfld("contato","Contato comercial")
@@ -1027,7 +1310,7 @@ function viewDemonstrativo(c){
     + '<span>Proposta<b>' + esc(S.prop.numero || "\u2014") + '</b></span>'
     + '<span>Data<b>' + esc(S.prop.data) + '</b></span>'
     + '<span>Situa\u00e7\u00e3o<b>' + (jaEmitida(S.prop.numero) ? "emitida" : "em aberto") + '</b></span>'
-    + '<span>Emitidas no ano<b>' + S.num.seq + '</b></span>'
+    + '<span>Emitidas em ' + anoNumeracao() + '<b>' + emitidasNoAno(anoNumeracao()) + '</b></span>'
     + (S.prop.cliente ? '<span>Para este cliente<b>' + nCli + '</b></span>' : '')
     + '</div>';
   h += '<div class="actions no-print">'
@@ -1041,7 +1324,7 @@ function viewDemonstrativo(c){
   if (S.verHistorico && S.num.historico.length){
     h += '<div class="tbl"><div class="h"><span>N\u00famero</span><span>Cliente</span>'
       + '<span>Data</span><span>Valor</span></div>';
-    S.num.historico.slice(0, 30).forEach(function(x){
+    S.num.historico.slice(0, 100).forEach(function(x){
       h += '<div class="row"><span>' + esc(x.numero) + '</span>'
         + '<span>' + esc(x.cliente) + '</span>'
         + '<span class="num">' + esc(x.data) + '</span>'
@@ -1104,6 +1387,7 @@ function pfld(key, label, wide, extra){
   return '<div class="fld'+(wide?" wide":"")+'"><label>'+esc(label)+'</label>'
     + '<span class="in"><input data-k="'+key+'" data-store="prop"'
     + (key === "cliente" ? ' id="campoCliente"' : '')
+    + (key === "numero" ? ' id="campoNumero" readonly tabindex="-1" style="cursor:default"' : '')
     + ' value="'+esc(S.prop[key])+'" spellcheck="false"></span>'
     + (extra ? '<span class="hint">'+esc(extra)+'</span>' : '') + '</div>';
 }
@@ -1114,7 +1398,7 @@ function viewFornecedores(c){
   var ids = ["A","B","C"];
   var res = {};
   ids.forEach(function(id){
-    var cc = compute(paramsForn(id));
+    var cc = compute(paramsForn(id), S.modo);
     res[id] = { c: cc, m: (S.modo === "direta" ? cc.direta : cc.co), nome: S.forn[id].nome || ("Fornecedor " + id) };
   });
 
@@ -1172,10 +1456,11 @@ function viewFornecedores(c){
   h += linha("Valor aduaneiro (CIF)", function(c){ return c.va; }, null);
   h += linha("Imposto de Importa\u00e7\u00e3o", function(c){ return c.ii; }, null);
   h += linha("Demais federais e taxas", function(c){ return c.subFed - c.ii; }, null);
+  if (c.regime.novo) h += linha("CBS + IBS na importa\u00e7\u00e3o", function(c){ return c.ibsCbsImp; }, null);
   h += linha("ICMS-importa\u00e7\u00e3o", function(c, m){ return m.icmsImp; }, null);
   h += linha("Despesas locais", function(c, m){ return m.despLocais; }, null);
   h += linha("Custo total desembolsado", function(c, m){ return m.desembolsado; }, null);
-  h += linha("Cr\u00e9ditos recuper\u00e1veis", function(c, m){ return c.ipiImp + c.pisImp + c.cofinsImp + m.credIcms + (m.credServico || 0); }, null);
+  h += linha("Cr\u00e9ditos recuper\u00e1veis", function(c, m){ return credTotal(c, m); }, null);
   h += linha("Custo l\u00edquido da mercadoria", function(c, m){ return m.custoLiq; }, null);
   h += linha("Custo l\u00edquido por " + un, function(c, m){ return m.custoLiqUnit; }, true);
   h += linha("Custo l\u00edquido por tonelada", function(c, m){ return m.custoLiqTon; }, true);
@@ -1193,7 +1478,8 @@ function viewFornecedores(c){
   h += linha("Demais federais por " + un, porUn(function(c){ return c.subFed - c.ii - c.antidumping; }), true);
   h += linha("ICMS-importa\u00e7\u00e3o por " + un, porUn(function(c, m){ return m.icmsImp; }), true);
   h += linha("Despesas locais por " + un, porUn(function(c, m){ return m.despLocais; }), true);
-  h += linha("Cr\u00e9ditos por " + un, porUn(function(c, m){ return -(c.ipiImp + c.pisImp + c.cofinsImp + m.credIcms + (m.credServico || 0)); }), false);
+  if (c.regime.novo) h += linha("CBS + IBS por " + un, porUn(function(c){ return c.ibsCbsImp; }), true);
+  h += linha("Cr\u00e9ditos por " + un, porUn(function(c, m){ return -credTotal(c, m); }), false);
   h += linha("Custo l\u00edquido por " + un, function(c, m){ return m.custoLiqUnit; }, true);
   h += '</div>';
 
@@ -1240,9 +1526,10 @@ function viewFornecedores(c){
   h += '<div class="grid">'
     + ffld("ii", "II \u2014 Imposto de Importa\u00e7\u00e3o", "%")
     + ffld("ipiImp", "IPI importa\u00e7\u00e3o", "%")
-    + ffld("pisImp", "PIS-Importa\u00e7\u00e3o", "%")
-    + ffld("cofinsImp", "COFINS-Importa\u00e7\u00e3o", "%")
-    + ffld("adicCofins", "Adicional COFINS-Importa\u00e7\u00e3o", "%", {hint:"N\u00e3o gera cr\u00e9dito"})
+    + ffld("pisImp", "PIS-Importa\u00e7\u00e3o", "%", {hint: c.regime.novo ? "Extinto no regime escolhido" : "S\u00f3 at\u00e9 2026"})
+    + ffld("cofinsImp", "COFINS-Importa\u00e7\u00e3o", "%", {hint: c.regime.novo ? "Extinto no regime escolhido" : "S\u00f3 at\u00e9 2026"})
+    + ffld("adicCofins", "Adicional COFINS-Importa\u00e7\u00e3o", "%", {hint:"N\u00e3o gera cr\u00e9dito" + (c.regime.novo ? " \u00b7 Extinto no regime escolhido" : "")})
+    + ffld("isImp", "Imposto Seletivo", "%", {hint:"S\u00f3 a partir de 2027 e para bens da lista do IS"})
     + ffld("afrmm", "AFRMM sobre o frete mar\u00edtimo", "%")
     + ffld("siscomex", "Taxa Siscomex/DUIMP", "R$")
     + ffld("antidumping", "Antidumping", "US$/t", {hint:"Varia por produtor e origem"})
@@ -1263,25 +1550,31 @@ function viewFontes(c){
     ["Vers\u00e3o deste simulador", "v" + VERSAO + ". Se o n\u00famero aqui n\u00e3o bate com o da vers\u00e3o que voc\u00ea recebeu, o navegador est\u00e1 abrindo um arquivo antigo: baixe de novo e recarregue com Ctrl+Shift+R."],
     ["Estrutura da carga","Uma importa\u00e7\u00e3o = um produto. Informa-se n\u00ba de cont\u00eaineres, quantidade e peso por cont\u00eainer e FOB por unidade; os totais s\u00e3o calculados. Frete internacional, frete nacional e armazenagem s\u00e3o por cont\u00eainer. Siscomex, despachante e outras despesas s\u00e3o por importa\u00e7\u00e3o."],
     ["II e prefer\u00eancia de origem","A al\u00edquota cheia vem da TEC do NCM. Acordos de complementa\u00e7\u00e3o econ\u00f4mica podem reduzir ou zerar o II mediante certificado de origem. No ACE 58 (Mercosul\u2013Peru) quase todo o universo tarif\u00e1rio est\u00e1 desgravado, com exce\u00e7\u00e3o de 12 c\u00f3digos de a\u00e7\u00facar, \u00e1lcool, pneus e artefatos t\u00eaxteis. Confirmar o c\u00f3digo e a regra de origem antes de aplicar a prefer\u00eancia."],
-    ["PIS/COFINS-Importa\u00e7\u00e3o","Lei 10.865/2004, art. 8\u00ba. Regra geral 2,10% e 9,65% sobre o valor aduaneiro. Cr\u00e9dito integral no Lucro Real, art. 15."],
-    ["Adicional da COFINS-Importa\u00e7\u00e3o","\u00a721 do art. 8\u00ba, com o cronograma do \u00a721-A: 0,8% em 2025, 0,6% em 2026 e 0,4% em 2027. N\u00e3o gera cr\u00e9dito \u2014 art. 15, \u00a71\u00ba-A, e STF Tema 1047. Verificar se o NCM consta da lista."],
-    ["PIS/COFINS sobre a venda","STF Tema 69 (RE 574.706): o ICMS destacado n\u00e3o comp\u00f5e a base. O simulador aplica a exclus\u00e3o por padr\u00e3o."],
+    ["PIS/COFINS-Importação (até 2026)","Lei 10.865/2004, art. 8º. Regra geral 2,10% e 9,65% sobre o valor aduaneiro. Crédito integral no Lucro Real, art. 15. Extintos a partir de 2027 (EC 132/2023): o simulador zera estes campos quando o ano escolhido é 2027 ou posterior."],
+    ["Adicional da COFINS-Importação (até 2026)","§21 do art. 8º, com o cronograma do §21-A: 0,8% em 2025 e 0,6% em 2026. Não gera crédito — art. 15, §1º-A, e STF Tema 1047. Deixa de existir junto com a COFINS em 2027."],
+    ["PIS/COFINS sobre a venda (até 2026)","STF Tema 69 (RE 574.706): o ICMS destacado não compõe a base. O simulador aplica a exclusão por padrão. A partir de 2027 a venda passa a ter CBS e IBS por fora."],
     ["AFRMM","Lei 14.301/2022 \u2014 8% na navega\u00e7\u00e3o de longo curso, sobre o frete mar\u00edtimo internacional. A n\u00e3o incid\u00eancia para o Norte e Nordeste alcan\u00e7a cabotagem e navega\u00e7\u00e3o interior, n\u00e3o o longo curso."],
     ["Taxa Siscomex","Valor por DI/DUIMP. Confirmar o n\u00famero de adi\u00e7\u00f5es com o despachante."],
     ["Antidumping","Aplicado em US$ por tonelada e definido por produtor e origem. A prefer\u00eancia tarif\u00e1ria do acordo n\u00e3o afasta o direito antidumping."],
     ["ICMS importa\u00e7\u00e3o","LC 87/96, art. 13, V: base formada por valor aduaneiro, II, IPI, IOF, demais despesas aduaneiras e o pr\u00f3prio imposto, por dentro. Confirmar quais despesas locais o estado exige na base."],
     ["ICMS venda 4%","Resolu\u00e7\u00e3o do Senado 13/2012 \u2014 al\u00edquota interestadual para importado revendido sem industrializa\u00e7\u00e3o. Venda interna usa a al\u00edquota do estado."],
-    ["IPI na revenda","Importador revendedor \u00e9 equiparado a industrial pelo RIPI (Decreto 7.212/2010): credita na entrada e destaca na sa\u00edda. Quando o cr\u00e9dito de entrada supera o d\u00e9bito de sa\u00edda forma-se saldo credor, monitorado na aba Venda."],
+    ["IPI na revenda","Importador revendedor é equiparado a industrial pelo RIPI (Decreto 7.212/2010): credita na entrada e destaca na saída. A partir de 2027 as alíquotas do IPI vão a zero, salvo produtos também industrializados na Zona Franca de Manaus — campo \"Produto mantém IPI\" na aba Parâmetros."],
     ["IRPJ/CSLL","Simplifica\u00e7\u00e3o de 15% + adicional de 10% + CSLL 9%. O adicional s\u00f3 incide sobre o que exceder R$ 20 mil por m\u00eas de lucro, ent\u00e3o em opera\u00e7\u00f5es pequenas a al\u00edquota linear superestima o imposto."],
     ["Taxa da trading","A remunera\u00e7\u00e3o tem duas partes: um percentual sobre o valor aduaneiro, que acompanha o tamanho da carga, e uma taxa fixa por cont\u00eainer, multiplicada pela quantidade de volumes. Confira no contrato se a taxa fixa \u00e9 mesmo por cont\u00eainer ou por processo: em algumas tradings ela \u00e9 por DUIMP, e a\u00ed basta informar o valor total no campo e deixar apenas um volume."],
     ["Conta e ordem \u2014 enquadramento","IN RFB 1.861/2018. A trading promove o despacho em seu nome, mas a mercadoria \u00e9 do adquirente. N\u00e3o h\u00e1 compra e venda entre as duas, apenas presta\u00e7\u00e3o de servi\u00e7o."],
-    ["Conta e ordem \u2014 PIS/COFINS","IN SRF 247/2002, art. 12, \u00a71\u00ba: a receita bruta da importadora \u00e9 apenas o valor dos servi\u00e7os. Lei 10.865/2004, art. 18: os cr\u00e9ditos de PIS/COFINS-Importa\u00e7\u00e3o s\u00e3o do adquirente."],
+    ["Conta e ordem — PIS/COFINS e IBS/CBS","Até 2026: IN SRF 247/2002, art. 12, §1º, a receita bruta da importadora é apenas o valor dos serviços; Lei 10.865/2004, art. 18, os créditos de PIS/COFINS-Importação são do adquirente. A partir de 2027: na LC 214/2025 o adquirente é contribuinte do IBS/CBS na importação e a trading responde solidariamente. A trading destaca CBS/IBS sobre o seu serviço e o adquirente credita."],
     ["Conta e ordem \u2014 IPI","RIPI art. 9\u00ba, IX: o adquirente equipara-se a estabelecimento industrial. \u00c9 ele quem credita o IPI da importa\u00e7\u00e3o e destaca o IPI na sa\u00edda."],
     ["Conta e ordem \u2014 ICMS (Tema 520)","STF, ARE 665.134: o sujeito ativo do ICMS-importa\u00e7\u00e3o \u00e9 o estado do destinat\u00e1rio legal. Em conta e ordem cabe ao estado do adquirente, de modo que benef\u00edcio fiscal do estado da trading n\u00e3o se aproveita se o adquirente estiver em outra UF."],
     ["Saldo credor de ICMS","Quando o ICMS-importa\u00e7\u00e3o \u00e9 pago \u00e0 al\u00edquota interna e a revenda sai a 4% interestadual, o cr\u00e9dito de entrada supera o d\u00e9bito de sa\u00edda e forma saldo credor. N\u00e3o \u00e9 perda cont\u00e1bil, mas \u00e9 caixa imobilizado sem prazo de realiza\u00e7\u00e3o."],
     ["Dois pisos de pre\u00e7o","Ponto de equil\u00edbrio cobre custo da mercadoria, impostos e vari\u00e1veis. O pre\u00e7o m\u00ednimo cobrindo os fixos inclui as despesas dedut\u00edveis rateadas."],
-    ["O que o modelo n\u00e3o cobre","ICMS-ST, DIFAL em venda para n\u00e3o contribuinte, varia\u00e7\u00e3o cambial entre o pagamento e o registro da DUIMP, custo financeiro do adiantamento, demurrage e ap\u00f3lice calculada sobre CIF \u00d7 110%."],
-    ["Reforma tribut\u00e1ria","LC 214/2025: 2026 \u00e9 ano-teste, com al\u00edquotas de 0,9% de CBS e 0,1% de IBS destacadas nos documentos fiscais e compensadas em PIS/COFINS, sem custo adicional. A estrutura vale para 2026; refazer o modelo a partir de 2027."]
+    ["O que o modelo não cobre","ICMS-ST, DIFAL em venda para não contribuinte, variação cambial entre o pagamento e o registro da DUIMP, custo financeiro do adiantamento, demurrage, apólice calculada sobre CIF × 110%, split payment (recolhimento do IBS/CBS no momento do pagamento, que antecipa o caixa), prazo de ressarcimento de saldo credor de IBS/CBS e a redução dos benefícios fiscais de ICMS na transição."],
+    ["Reforma tributária — regime por ano","EC 132/2023 e LC 214/2025. 2026: ano-teste, CBS 0,9% e IBS 0,1% compensados com PIS/COFINS, sem custo adicional — o simulador usa a regra antiga. 2027–2028: PIS/COFINS extintos, CBS plena, IBS 0,1% (0,05% estadual + 0,05% municipal), IPI zerado e início do Imposto Seletivo. 2029 a 2032: ICMS a 90%, 80%, 70% e 60% da alíquota, com o IBS subindo na mesma proporção. 2033: só IBS e CBS. O ano escolhido na aba Parâmetros é o do desembaraço: é ele que define o fato gerador na importação."],
+    ["Alíquota da CBS em 2027","O TCU calculou a alíquota de referência em 11,3% (outubro de 2026). Em 2027 e 2028 a CBS é a referência menos 0,1 ponto percentual (LC 214, art. 347): 11,2% se a referência for mantida. O Senado tem até 15/12/2026 para fixar o percentual por resolução; sem resolução, vale o cálculo do TCU. Conferir e ajustar o campo CBS."],
+    ["IBS e CBS na importação","LC 214/2025: base de cálculo = valor aduaneiro + II + Imposto Seletivo + taxas (Siscomex e outras), AFRMM e direitos antidumping, compensatórios e de salvaguarda. IPI, ICMS, ISS, o IBS e a própria CBS ficam fora da base. Cobrados por fora, no registro da DUIMP. Geram crédito integral na não cumulatividade plena, por isso saem do custo líquido."],
+    ["IBS e CBS na venda","Cobrados por fora, como o IPI: o preço informado é sem esses tributos e o cliente paga o preço mais CBS e IBS. A base exclui o ICMS destacado durante a transição. Não reduzem o resultado: a empresa recolhe o débito da venda menos o crédito da importação. Por isso o ponto de equilíbrio e o preço-alvo deixam de incluir PIS/COFINS no denominador."],
+    ["Impacto no preço","Um preço de 2026 já embutia PIS/COFINS por dentro. Mantido o mesmo preço em 2027, o cliente paga a mais a CBS/IBS por fora e a margem da empresa sobe. Para manter o valor final ao cliente, reduza o preço de venda; a aba Preço-alvo mostra o mínimo e o sugerido já no regime novo."],
+    ["Imposto Seletivo","Incide uma vez, a partir de 2027, sobre bens prejudiciais à saúde ou ao meio ambiente da lista da LC 214/2025. Para produtos fora da lista, manter zero. O simulador usa base simplificada de valor aduaneiro mais II; confirmar a base exata se o produto estiver na lista."],
+    ["ICMS na transição","A alíquota informada é multiplicada pelo fator do ano: 100% até 2028, 90% em 2029, 80% em 2030, 70% em 2031, 60% em 2032 e zero em 2033. IBS e CBS não entram na base do ICMS — confirmar com a contabilidade o tratamento no estado de desembaraço."]
   ];
   var h = head("Fontes, premissas e pontos a validar", ctx(c));
   h += sec(null, null, "Os n\u00fameros carregados s\u00e3o exemplos. Substituir pelos dados reais antes de decidir.");
@@ -1294,7 +1587,8 @@ function viewFontes(c){
 function render(){
   var boot = document.getElementById("boot");
   if (boot && boot.parentNode) boot.parentNode.removeChild(boot);
-  var c = compute(S.p);
+  atualizarNumero();
+  var c = compute(S.p, S.modo);
   document.getElementById("tabs").innerHTML = TABS.map(function(t){
     return '<button data-tab="'+t[0]+'" class="'+(S.tab===t[0]?"on":"")+'">'+esc(t[1])+'</button>'; }).join("");
   var v = { resumo:viewResumo, parametros:viewParametros, nacionalizacao:viewNacionalizacao,
@@ -1348,8 +1642,8 @@ document.addEventListener("click", function(e){
     return; }
   if (t.getAttribute("data-act") === "irContaOrdem"){ S.modo = "co"; render(); window.scrollTo(0,0); return; }
   if (t.getAttribute("data-act") === "novaProposta"){
-    S.prop.numero = proximoNumero();
     S.prop.data = hojeBR();
+    S.prop.numero = proximoLivre();
     render(); return;
   }
   if (t.getAttribute("data-act") === "verHistorico"){ S.verHistorico = !S.verHistorico; render(); return; }
@@ -1363,42 +1657,38 @@ document.addEventListener("input", function(e){
   var store = storeOf(el.getAttribute("data-store"));
   var chave = el.getAttribute("data-k");
   if (el.hasAttribute("data-num")){
-    store[chave] = String(parseField(el.value, parseInt(el.getAttribute("data-num"), 10)));
+    // guarda ja arredondado a precisao do campo: a forma canonica nunca fica ambigua
+    var dn = parseInt(el.getAttribute("data-num"), 10);
+    store[chave] = String(Number(parseField(el.value, dn).toFixed(dn)));
   } else {
     store[chave] = el.value;
   }
   if (el.tagName === "SELECT") { render(); return; }
-  // mudou o cliente numa proposta ja emitida: a proxima ganha numero novo
-  if (el.getAttribute("data-store") === "prop" && chave === "cliente" && jaEmitida(S.prop.numero)){
-    S.prop.numero = proximoNumero();
-    render();
-    var campo = document.getElementById("campoCliente");
-    if (campo){ campo.focus(); try{ campo.setSelectionRange(campo.value.length, campo.value.length); }catch(e){} }
-    return;
-  }
   softRefresh();
 });
 document.addEventListener("blur", function(e){
   var el = e.target;
   if (!el.hasAttribute || !el.hasAttribute("data-num")) return;
   var d = parseInt(el.getAttribute("data-num"), 10);
-  var val = Number(parseField(el.value, d).toFixed(d));   // guarda com a precisao do campo
-  storeOf(el.getAttribute("data-store"))[el.getAttribute("data-k")] = String(val);
-  el.value = val.toLocaleString("pt-BR", {minimumFractionDigits:0, maximumFractionDigits:d});
-  render();
+  el.value = fmtNum(storeOf(el.getAttribute("data-store"))[el.getAttribute("data-k")], d);
+  if (refreshTimer !== null) softRefresh(true);
 }, true);
 
 var refreshTimer = null;
-function softRefresh(){
+function softRefresh(imediato){
   clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(function(){
-    var c = compute(S.p), m = M(c), un = u();
+  function atualizar(){
+    refreshTimer = null;
+    atualizarNumero();
+    var cn = document.getElementById("campoNumero");
+    if (cn) cn.value = S.prop.numero;
+    var c = compute(S.p, S.modo), m = M(c), un = u();
     document.getElementById("kpis").innerHTML =
         kpi("Custo l\u00edquido / "+un, money(m.custoLiqUnit,4))
       + kpi("Pre\u00e7o de venda / "+un, money(c.preco,4))
       + kpi("Margem l\u00edquida", perc(m.margemLiq))
       + kpi("Lucro l\u00edquido", money(m.liquido))
-      + '<div class="mode">'+(S.modo==="direta"?"Direta":"Conta e ordem")+'</div>';
+      + '<div class="mode">'+(S.modo==="direta"?"Direta":"Conta e ordem")+' \u00b7 v'+VERSAO+'</div>';
     var cb = document.getElementById("calcbar");
     if (cb){ var box = document.createElement("div"); box.innerHTML = calcbarHTML(c);
              cb.parentNode.replaceChild(box.firstChild, cb); }
@@ -1426,7 +1716,9 @@ function softRefresh(){
                 old.parentNode.replaceChild(wrap.firstChild, old); }
     }
     save();
-  }, 250);
+  }
+  if (imediato) atualizar();
+  else refreshTimer = setTimeout(atualizar, 250);
 }
 
 /* ---------------------- IMPRESSAO ---------------------- */
@@ -1444,13 +1736,18 @@ function nomeArquivoDoc(){
 /* Imprime a versao pedida, independentemente da que esta na tela,
    e devolve a tela ao estado anterior. */
 function imprimirVersao(cliente){
-  var antes = S.versaoCliente;
-  S.versaoCliente = cliente;
-  registrarProposta(compute(S.p));   // consome o n\u00famero: o pr\u00f3ximo ser\u00e1 novo
-  render();
-  printDoc(function(){
-    if (antes !== cliente){ S.versaoCliente = antes; render(); }
-  });
+  function preparar(){
+    var antes = S.versaoCliente;
+    S.versaoCliente = cliente;
+    registrarProposta(compute(S.p, S.modo));
+    render();
+    printDoc(function(){
+      if (antes !== cliente){ S.versaoCliente = antes; render(); }
+    });
+  }
+  // Serializa a leitura e a gravação do sequencial entre abas da mesma origem.
+  if (navigator.locks) return navigator.locks.request("epic_num", preparar);
+  preparar();
 }
 
 function printDoc(aoTerminar){
@@ -1471,7 +1768,7 @@ function printDoc(aoTerminar){
 }
 
 function copyDoc(){
-  var c = compute(S.p), p = S.p, pr = S.prop, un = u();
+  var c = compute(S.p, S.modo), p = S.p, pr = S.prop, un = u();
   var linhas = [
     "PROPOSTA COMERCIAL N\u00ba " + pr.numero,
     pr.emitente + (pr.emitenteCnpj ? " \u2014 CNPJ " + pr.emitenteCnpj : ""),
@@ -1481,17 +1778,22 @@ function copyDoc(){
     "C\u00e2mbio PTAX: R$ " + brl(c.ptax, 4) + " por US$ 1,00",
     "Quantidade: " + qty(c.qtd) + " " + un + " (" + qty(c.nVol) + " cont\u00eainer(es))",
     "Porto de destino: " + pr.porto, "",
-    "Pre\u00e7o unit\u00e1rio sem IPI: " + money(c.preco,4) + " por " + un,
-    "IPI (" + brl(num(p.ipiSaida),2) + "%): " + money(c.ipiNF),
-    "Pre\u00e7o unit\u00e1rio com IPI: " + money(c.qtd? c.totalCliente/c.qtd : 0, 4)
+    "Pre\u00e7o unit\u00e1rio " + rotSem(c) + ": " + money(c.preco,4) + " por " + un,
   ];
+  var R = c.regime, mm = M(c);
+  if (R.ipi || c.ipiNF > 0) linhas.push("IPI (" + brl(num(p.ipiSaida),2) + "%): " + money(c.ipiNF));
+  if (R.novo){
+    linhas.push("CBS (" + perc(R.aliqCbs) + ", por fora): " + money(mm.cbsVenda));
+    linhas.push("IBS (" + perc(R.aliqIbs) + ", por fora): " + money(mm.ibsVenda));
+  }
+  linhas.push("Pre\u00e7o unit\u00e1rio " + rotPorFora(c) + ": " + money(c.qtd? c.totalCliente/c.qtd : 0, 4));
   var servT = (S.modo === "co" && !c.tradingCli) ? c.co.servicoTrading : 0;
   var porForaT = c.freteClienteTotal + ((S.modo === "co" && c.tradingCli) ? c.servicoTradingTotal : 0);
   if (servT > 0){
     linhas.push("Taxa de servi\u00e7o da trading: " + money(servT));
     linhas.push("Taxa da trading por " + un + ": " + money(c.qtd ? servT / c.qtd : 0, 4));
     linhas.push("VALOR TOTAL DA OPERA\u00c7\u00c3O: " + money(c.totalCliente + servT));
-    linhas.push("Custo unit\u00e1rio total, com IPI e taxa: "
+    linhas.push("Custo unit\u00e1rio total, " + rotPorFora(c) + " e taxa: "
                 + money(c.qtd ? (c.totalCliente + servT) / c.qtd : 0, 4) + " por " + un);
   } else {
     linhas.push("VALOR TOTAL: " + money(c.totalCliente));
@@ -1514,6 +1816,7 @@ function copyDoc(){
   linhas.push("Prazo de entrega: " + pr.prazo);
   linhas.push("Condi\u00e7\u00f5es de pagamento: " + pr.pagamento);
   if (pr.contato) linhas.push("Contato: " + pr.contato);
+  linhas.push("Regime tribut\u00e1rio considerado: " + nomeRegime(R));
   if (pr.obs) linhas.push("", "Observa\u00e7\u00f5es: " + pr.obs);
   var txt = linhas.join("\n");
   var msg = document.getElementById("copyMsg");
@@ -1539,10 +1842,17 @@ function copyDoc(){
   var b = document.getElementById("brandLogo"); if (b) b.src = LOGO_LIGHT;
   var f = document.getElementById("favicon");   if (f) f.href = LOGO_DARK;
 
-  // a data \u00e9 sempre a do dia em que a simula\u00e7\u00e3o est\u00e1 sendo feita
-  S.prop.data = hojeBR();
-  // se o n\u00famero em uso j\u00e1 foi emitido, ou nunca existiu, puxa o pr\u00f3ximo
-  if (!S.prop.numero || jaEmitida(S.prop.numero)) S.prop.numero = proximoNumero();
+  if (!S.prop.data) S.prop.data = hojeBR();
+  if (!S.prop.numeroLegado && /^\d+\/\d{4}$/.test(S.prop.numero)){
+    S.prop.numeroLegado = S.prop.numero;
+  }
+  // outra aba emitiu uma proposta: atualiza o contador e o n\u00famero desta
+  window.addEventListener("storage", function(ev){
+    if (ev.key !== "epic_num") return;
+    sincronizarNum();
+    if (S.tab !== "demonstrativo") return;
+    S.semSalvar = true; try { render(); } finally { S.semSalvar = false; }
+  });
 })();
 
 render();
